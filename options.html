@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SelectX Studio</title>
+<link rel="stylesheet" href="options.css">
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>SelectX Studio</h1>
+    <span id="saved">Saved</span>
+  </header>
+  <nav id="tabs">
+    <button data-tab="vault" class="on">Vocabulary Vault</button>
+    <button data-tab="toolbar">Toolbar</button>
+    <button data-tab="lang">Languages</button>
+    <button data-tab="look">Appearance</button>
+  </nav>
+
+  <main>
+    <section id="vault" class="panel on">
+      <div class="bar"><p id="count"></p><button class="btn" id="export">⬇ Export Anki / CSV</button></div>
+      <div id="grid" class="grid"></div>
+    </section>
+
+    <section id="toolbar" class="panel">
+      <h2>Expansion style</h2>
+      <p class="hint">How the toolbar opens when you hover the bubble over selected text.</p>
+      <div class="styles" id="styleCards">
+        <button class="stylecard" data-v="pill"><div class="prev" id="prevPill"></div><b>Pill expansion</b><span>Bubble stretches into a horizontal glass bar; icons bloom left to right.</span></button>
+        <button class="stylecard" data-v="radial"><div class="prev" id="prevRadial"></div><b>Radial expansion</b><span>Icons fan out around the bubble on an arc.</span></button>
+      </div>
+
+      <h2>Spheres</h2>
+      <p class="hint">Reorder or hide actions. The pill resizes to fit.</p>
+      <ul id="spheres" class="spheres"></ul>
+
+      <h2>Search engine</h2>
+      <select id="engine"></select>
+    </section>
+
+    <section id="lang" class="panel">
+      <h2>Translation</h2>
+      <label class="line">Default target language <select id="target"></select></label>
+      <label class="line"><input type="checkbox" id="roman"> Show romanized transliteration</label>
+      <label class="line"><input type="checkbox" id="detect"> Detect non-Latin scripts and define in English</label>
+      <label class="line"><input type="checkbox" id="auto"> Auto-pronounce when the card opens</label>
+    </section>
+
+    <section id="look" class="panel">
+      <h2>Animation spring</h2>
+      <div class="seg" id="spring"><button data-v="1.35">Snappy</button><button data-v="1">Liquid</button><button data-v="0.7">Cinematic</button></div>
+      <h2>Magnetic glide distance</h2>
+      <p class="hint">Words closer than this glide the card; farther words reset to a fresh bubble.</p>
+      <div class="line"><input type="range" id="glide" min="80" max="320" step="10"><b id="glideV"></b></div>
+      <h2>Card size</h2>
+      <div class="line"><input type="range" id="scale" min="62" max="135" step="1"><b id="scaleV"></b></div>
+      <h2>Glass frost</h2>
+      <div class="seg" id="frost"><button data-v="crystal">Crystal</button><button data-v="silk">Silk</button><button data-v="solid">Solid</button></div>
+    </section>
+  </main>
+</div>
+<script src="shared.js"></script>
+<script src="icons.js"></script>
+<script src="options.js"></script>
+</body>
+</html>

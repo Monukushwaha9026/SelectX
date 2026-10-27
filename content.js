@@ -1,1818 +1,955 @@
-// SelectX - Content Script (Concept UI Match + Translation on Top + Option C Streaming + 500 Word Limit)
+/* SelectX content script
+   - Shadow DOM host (#selectx-root)
+   - Toolbar: PILL expansion or RADIAL expansion (Settings > Toolbar)
+   - Dictionary / Translate card, drag + resize, quick settings
+   - 4-rule spatial physics engine for word-to-word selection
+*/
 (function () {
   'use strict';
+  if (window.__selectxLoaded) return;
+  window.__selectxLoaded = true;
 
-  // Prevent multiple injections
-  if (window.__SELECTX_INJECTED__) return;
-  window.__SELECTX_INJECTED__ = true;
+  const SX = globalThis.SX;
+  let cfg = SX.normalize(null);
 
-  // Language mapping
-  const LANG_NAMES = {
-    'hi': 'Hindi',
-    'en': 'English',
-    'es': 'Spanish',
-    'fr': 'French',
-    'de': 'German',
-    'ja': 'Japanese',
-    'bn': 'Bengali',
-    'mr': 'Marathi'
+  const clamp = (v, a, b) => Math.min(Math.max(v, a), b);
+  const esc = SX.esc;
+  const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+  const short = (s, n = 26) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
+  const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+
+  const send = (msg) => {
+    try {
+      return chrome.runtime.sendMessage(msg).catch((e) => ({ ok: false, error: String((e && e.message) || e) }));
+    } catch (e) {
+      return Promise.resolve({ ok: false, error: 'SelectX was updated. Refresh this page.' });
+    }
   };
 
-  const LANG_SPEECH_MAP = {
-    'hi': 'hi-IN',
-    'en': 'en-US',
-    'es': 'es-ES',
-    'fr': 'fr-FR',
-    'de': 'de-DE',
-    'ja': 'ja-JP',
-    'bn': 'bn-IN',
-    'mr': 'mr-IN'
-  };
+  let host, root, layer, toastEl;
+  const st = { sel: null, tb: null, card: null, clearTimer: 0 };
 
-  // Fast In-Memory Script Cache (<10ms instant response)
-  const localDefCache = new Map();
-  const localTransCache = new Map();
-
-  // State
-  let hostElement = null;
-  let shadowRoot = null;
-  let floatingBtn = null;
-  let cardElement = null;
-  let currentSelectionText = '';
-  let currentWordCount = 0;
-  let activeTab = 'define'; // 'define' | 'translate'
-  let cachedDefinitionData = null;
-  let cachedTranslationData = null;
-  let selectionDebounceTimer = null;
-  let lastSelectionCoords = { x: 0, y: 0, rect: null, scrollY: 0 };
-  let currentAudio = null;
-  let isDraggingCard = false;
-
-  // Settings
-  let preferredLang = 'hi';
-  let showMode = 'both';
-  let theme = 'light';
-  let autoExpand = true;
-  let fontScale = 100;
-
-  function loadSettings() {
-    chrome.storage.sync.get(['preferredLang', 'showMode', 'theme', 'autoExpand', 'fontScale'], (res) => {
-      if (res.preferredLang) preferredLang = res.preferredLang;
-      if (res.showMode) showMode = res.showMode;
-      if (res.theme) theme = res.theme;
-      if (typeof res.autoExpand !== 'undefined') autoExpand = !!res.autoExpand;
-      if (res.fontScale) fontScale = res.fontScale;
-      applyTheme();
-      applyFontScale();
-    });
+  /* ============================================================ INIT */
+  async function init() {
+    try { cfg = await SX.getSettings(); } catch (e) { return; }
+    buildHost();
+    applyCfg();
+    bindEvents();
   }
 
-  // Listen for storage changes
-  chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === 'sync') {
-      if (changes.preferredLang) preferredLang = changes.preferredLang.newValue;
-      if (changes.showMode) showMode = changes.showMode.newValue;
-      if (typeof changes.autoExpand !== 'undefined') autoExpand = !!changes.autoExpand.newValue;
-      if (changes.fontScale) {
-        fontScale = changes.fontScale.newValue;
-        applyFontScale();
-      }
-      if (changes.theme) {
-        theme = changes.theme.newValue;
-        applyTheme();
-      }
-    }
-  });
-
-  function applyFontScale() {
-    if (cardElement) {
-      cardElement.style.setProperty('--sx-font-scale', (fontScale / 100).toString());
-    }
-  }
-
-  // Listen for system theme changes
-  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
-    if (theme === 'system') applyTheme();
-  });
-
-  loadSettings();
-
-  // Initialize Host & Shadow DOM
-  function ensureShadowDOM() {
-    if (!hostElement) {
-      hostElement = document.createElement('div');
-      hostElement.id = 'selectx-root-container';
-      hostElement.style.cssText = 'all: initial; position: absolute; top: 0; left: 0; width: 0; height: 0; z-index: 2147483647;';
-      document.documentElement.appendChild(hostElement);
-      shadowRoot = hostElement.attachShadow({ mode: 'open' });
-
-      const styleEl = document.createElement('style');
-      styleEl.textContent = getEmbeddedStyles();
-      shadowRoot.appendChild(styleEl);
-    }
-  }
-
-  function getEffectiveTheme() {
-    if (theme === 'dark') return 'theme-dark';
-    if (theme === 'light') return 'theme-light';
-    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'theme-dark' : 'theme-light';
-  }
-
-  function applyTheme() {
-    const eff = getEffectiveTheme();
-    if (shadowRoot && cardElement) {
-      cardElement.className = `sx-card ${eff}`;
-    }
-    if (shadowRoot && floatingBtn) {
-      floatingBtn.className = `sx-floating-btn ${eff}`;
-    }
-  }
-
-  // Global Keydown (Escape, Arrow Nudge & Arrow Resize)
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      hideFloatingBtn();
-      hideCard();
-      return;
+  function buildHost() {
+    host = document.createElement('div');
+    host.id = 'selectx-root';
+    host.style.cssText = 'position:absolute;top:0;left:0;width:0;height:0;z-index:2147483647;pointer-events:none;';
+    root = host.attachShadow({ mode: 'open' });
+    try {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(SX.CSS);
+      root.adoptedStyleSheets = [sheet];
+    } catch (e) {
+      const s = document.createElement('style');
+      s.textContent = SX.CSS;
+      root.appendChild(s);
     }
 
-    if (cardElement && cardElement.style.display !== 'none') {
-      const rect = cardElement.getBoundingClientRect();
-      let handled = false;
-
-      // Resizing via Shift+Arrow or Ctrl+Arrow
-      if (e.shiftKey || e.ctrlKey || e.altKey) {
-        const resizeStep = 24;
-        const minW = 280, maxW = Math.min(800, window.innerWidth - 32);
-        const minH = 200, maxH = Math.min(700, window.innerHeight - 32);
-
-        if (e.key === 'ArrowRight') {
-          const newW = Math.min(maxW, Math.max(minW, rect.width + resizeStep));
-          cardElement.style.width = `${newW}px`;
-          handled = true;
-        } else if (e.key === 'ArrowLeft') {
-          const newW = Math.max(minW, rect.width - resizeStep);
-          cardElement.style.width = `${newW}px`;
-          handled = true;
-        } else if (e.key === 'ArrowDown') {
-          const newH = Math.min(maxH, Math.max(minH, rect.height + resizeStep));
-          cardElement.style.height = `${newH}px`;
-          handled = true;
-        } else if (e.key === 'ArrowUp') {
-          const newH = Math.max(minH, rect.height - resizeStep);
-          cardElement.style.height = `${newH}px`;
-          handled = true;
-        }
-      } else {
-        // Moving / Nudging card with Arrow keys
-        const moveStep = 15;
-        if (e.key === 'ArrowLeft') {
-          const newLeft = Math.max(16, rect.left - moveStep);
-          cardElement.style.left = `${newLeft}px`;
-          handled = true;
-        } else if (e.key === 'ArrowRight') {
-          const newLeft = Math.min(window.innerWidth - rect.width - 16, rect.left + moveStep);
-          cardElement.style.left = `${newLeft}px`;
-          handled = true;
-        } else if (e.key === 'ArrowUp') {
-          const newTop = Math.max(16, rect.top - moveStep);
-          cardElement.style.top = `${newTop}px`;
-          handled = true;
-        } else if (e.key === 'ArrowDown') {
-          const newTop = Math.min(window.innerHeight - 40, rect.top + moveStep);
-          cardElement.style.top = `${newTop}px`;
-          handled = true;
-        }
-      }
-
-      if (handled && !isInputOrEditable(e.target)) {
-        e.preventDefault();
-      }
-    }
-  }, true);
-
-  // Outside click to dismiss (only if not starting a new text selection)
-  let mouseDownPos = { x: 0, y: 0 };
-  let cardVisibleOnMouseDown = false;
-
-  document.addEventListener('mousedown', (e) => {
-    if (isDraggingCard) return;
-    const path = e.composedPath ? e.composedPath() : [];
-    if (hostElement && path.includes(hostElement)) {
-      return;
-    }
-    mouseDownPos = { x: e.clientX, y: e.clientY };
-    cardVisibleOnMouseDown = (cardElement && cardElement.style.display !== 'none');
-    hideFloatingBtn();
-  });
-
-  // On scroll: Auto dismiss if original selection scrolls > 200px away
-  window.addEventListener('scroll', () => {
-    if (cardElement && cardElement.style.display !== 'none' && lastSelectionCoords.scrollY) {
-      const deltaScroll = Math.abs(window.scrollY - lastSelectionCoords.scrollY);
-      if (deltaScroll > 200) {
-        hideCard();
-      }
-    }
-  }, { passive: true });
-
-  // Fast 60ms debounced selection listener
-  document.addEventListener('mouseup', (e) => {
-    if (isDraggingCard) return;
-    const path = e.composedPath ? e.composedPath() : [];
-    if (hostElement && path.includes(hostElement)) {
-      return;
-    }
-    if (selectionDebounceTimer) clearTimeout(selectionDebounceTimer);
-    selectionDebounceTimer = setTimeout(() => {
-      handleSelection(e);
-    }, 60);
-  });
-
-  function isInputOrEditable(element) {
-    if (!element) return false;
-    const tag = element.tagName ? element.tagName.toLowerCase() : '';
-    return tag === 'input' || tag === 'textarea' || element.isContentEditable;
-  }
-
-  function handleSelection(e) {
-    if (hostElement && e && e.composedPath().includes(hostElement)) return;
-    if (e && isInputOrEditable(e.target)) return;
-
-    const selection = window.getSelection();
-    if (!selection || selection.rangeCount === 0 || selection.isCollapsed) {
-      hideFloatingBtn();
-      // If user simply clicked outside without selecting text, dismiss the card
-      const dist = Math.hypot(e.clientX - mouseDownPos.x, e.clientY - mouseDownPos.y);
-      if (dist < 6 && cardVisibleOnMouseDown) {
-        hideCard();
-      }
-      return;
-    }
-
-    const text = selection.toString().trim();
-    const words = text.split(/\s+/).filter(Boolean);
-    if (words.length < 1) {
-      hideFloatingBtn();
-      return;
-    }
-    if (words.length > 500) {
-      hideFloatingBtn();
-      showToast("Selection exceeds 500-word limit (" + words.length + " words)");
-      return;
-    }
-
-    if (showMode === 'contextOnly') return;
-
-    const range = selection.getRangeAt(0);
-    const rect = range.getBoundingClientRect();
-    if (!rect || (rect.width === 0 && rect.height === 0)) return;
-
-    currentSelectionText = text;
-    currentWordCount = words.length;
-
-    // Check if card was already visible when user started this selection
-    const isCardAlreadyOpen = cardVisibleOnMouseDown || (cardElement && cardElement.style.display !== 'none');
-
-    if (isCardAlreadyOpen) {
-      // User requested: Card is already appearing, instantly update card with the new word without pressing floating button
-      lastSelectionCoords = { x: rect.left, y: rect.bottom, rect: rect, scrollY: window.scrollY };
-      triggerCardDisplay(text);
-    } else {
-      showFloatingButton(rect);
-    }
-  }
-
-  // Floating Button creation & positioning
-  function showFloatingButton(rect) {
-    ensureShadowDOM();
-    hideCard();
-
-    if (!floatingBtn) {
-      floatingBtn = document.createElement('div');
-      floatingBtn.className = `sx-floating-btn ${getEffectiveTheme()}`;
-      floatingBtn.title = 'SelectX: Translate / Define';
-      floatingBtn.innerHTML = `
-        <svg viewBox="0 0 24 24" class="sx-sf-icon">
-          <path d="M12.87 15.07l-2.54-2.51.03-.03c1.74-1.94 2.98-4.17 3.71-6.53H17V4h-7V2H8v2H1v2h11.17C11.5 7.92 10.44 9.75 9 11.35 8.07 10.32 7.3 9.19 6.69 8h-2c.73 1.63 1.73 3.17 2.98 4.56l-5.09 5.02L4 19l5-5 3.11 3.11.76-2.04zM18.5 10h-2L12 22h2l1.12-3h4.75L21 22h2l-4.5-12zm-2.62 7l1.62-4.33L19.12 17h-3.24z" fill="currentColor"/>
-        </svg>
-      `;
-      const handleTrigger = (ev) => {
-        ev.stopPropagation();
-        ev.preventDefault();
-        floatingBtn.classList.add('is-pressed');
-        setTimeout(() => {
-          if (floatingBtn) floatingBtn.classList.remove('is-pressed');
-          triggerCardDisplay();
-        }, 60);
-      };
-      floatingBtn.addEventListener('click', handleTrigger);
-      shadowRoot.appendChild(floatingBtn);
-    }
-
-    const btnSize = 36;
-    const padding = 8;
-    let top = rect.top - btnSize - padding;
-    let left = rect.left + (rect.width / 2) - (btnSize / 2);
-
-    if (top < 16) {
-      top = rect.bottom + padding;
-    }
-
-    if (left < 16) left = 16;
-    if (left + btnSize > window.innerWidth - 16) {
-      left = window.innerWidth - btnSize - 16;
-    }
-
-    lastSelectionCoords = { x: left, y: top, rect: rect, scrollY: window.scrollY };
-
-    floatingBtn.style.top = `${top}px`;
-    floatingBtn.style.left = `${left}px`;
-    floatingBtn.style.display = 'flex';
-  }
-
-  function hideFloatingBtn() {
-    if (floatingBtn) {
-      floatingBtn.style.display = 'none';
-    }
-  }
-
-  function hideCard() {
-    if (activeStreamTimer) {
-      clearInterval(activeStreamTimer);
-      activeStreamTimer = null;
-    }
-    if ('speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
-    }
-    if (cardElement && cardElement.style.display !== 'none') {
-      cardElement.classList.add('is-dismissing');
-      setTimeout(() => {
-        if (cardElement) {
-          cardElement.style.display = 'none';
-          cardElement.classList.remove('is-dismissing');
-        }
-      }, 180);
-    }
-    if (currentAudio) {
-      currentAudio.pause();
-      currentAudio = null;
-    }
-  }
-
-  // Toast notification for user feedback (e.g. 500 word limit)
-  let activeToast = null;
-  function showToast(message) {
-    ensureShadowDOM();
-    if (activeToast) activeToast.remove();
-    const toast = document.createElement('div');
-    toast.className = `sx-toast ${getEffectiveTheme()}`;
-    toast.textContent = message;
-    shadowRoot.appendChild(toast);
-    activeToast = toast;
-    setTimeout(() => {
-      if (toast) {
-        toast.classList.add('is-dismissing');
-        setTimeout(() => toast.remove(), 250);
-      }
-    }, 2800);
-  }
-
-  // Trigger Card display
-  function triggerCardDisplay(customText) {
-    if (activeStreamTimer) {
-      clearInterval(activeStreamTimer);
-      activeStreamTimer = null;
-    }
-    if ('speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
-    }
-    if (customText) {
-      currentSelectionText = customText.trim();
-      currentWordCount = currentSelectionText.split(/\s+/).filter(Boolean).length;
-    }
-    if (!currentSelectionText) return;
-
-    hideFloatingBtn();
-    ensureShadowDOM();
-
-    activeTab = currentWordCount <= 2 ? 'define' : 'translate';
-    cachedDefinitionData = null;
-    cachedTranslationData = null;
-
-    renderCardSkeleton();
-    positionCard();
-    fetchCardData();
-  }
-
-  // Position Card with dynamic viewport awareness & bidirectional expansion
-  function positionCard() {
-    if (!cardElement) return;
-
-    // Calculate smart width based on selection length:
-    // Short word (explain): ~320px
-    // Paragraph (You hear a calm voice...): ~440px - 480px
-    let cardWidth = 330;
-    if (currentWordCount <= 2) {
-      cardWidth = 320;
-    } else if (currentWordCount <= 8) {
-      cardWidth = 360;
-    } else if (currentWordCount <= 25) {
-      cardWidth = 420;
-    } else {
-      cardWidth = 470;
-    }
-
-    const padding = 10;
-    const marginEdge = 18;
-
-    // Set dynamic max-height based on available viewport
-    const maxAvailableH = Math.max(260, window.innerHeight - 36);
-    cardElement.style.maxHeight = `${maxAvailableH}px`;
-
-    // Reset inline width/height on fresh open so it auto-fits unless user drags resize
-    if (!cardElement.classList.contains('has-custom-size')) {
-      cardElement.style.width = `${cardWidth}px`;
-      cardElement.style.height = 'auto';
-    } else {
-      cardWidth = cardElement.offsetWidth || cardWidth;
-    }
-
-    let targetX = lastSelectionCoords.x;
-    let targetY = lastSelectionCoords.y;
-
-    if (lastSelectionCoords.rect) {
-      const r = lastSelectionCoords.rect;
-
-      // Horizontal alignment: Center relative to selection if selection is narrower than card
-      if (r.width < cardWidth) {
-        targetX = r.left + (r.width / 2) - (cardWidth / 2);
-      } else {
-        targetX = r.left;
-      }
-
-      // Vertical positioning: Check if selection is in lower half of the screen
-      const isLowerHalf = r.bottom > (window.innerHeight * 0.52);
-
-      if (isLowerHalf) {
-        // Place above the selected text so it expands upward safely
-        const estH = cardElement.offsetHeight || (currentWordCount > 8 ? 360 : 220);
-        targetY = Math.max(marginEdge, r.top - estH - padding);
-      } else {
-        // Place below the selected text
-        targetY = r.bottom + padding;
-      }
-    }
-
-    // Viewport horizontal edge boundaries
-    if (targetX + cardWidth > window.innerWidth - marginEdge) {
-      targetX = window.innerWidth - cardWidth - marginEdge;
-    }
-    if (targetX < marginEdge) {
-      targetX = marginEdge;
-    }
-
-    cardElement.style.left = `${Math.round(targetX)}px`;
-    cardElement.style.top = `${Math.round(targetY)}px`;
-    cardElement.style.display = 'flex';
-
-    // Verify and clamp position after content renders
-    requestAnimationFrame(() => {
-      clampCardToViewport();
-    });
-  }
-
-  // Ensures 100% of the card is visible on screen, never cut off by taskbar or header
-  function clampCardToViewport() {
-    if (!cardElement || cardElement.style.display === 'none') return;
-    const rect = cardElement.getBoundingClientRect();
-    const marginEdge = 16;
-    let newTop = rect.top;
-
-    // If bottom edge falls off screen (e.g. into taskbar)
-    if (rect.bottom > window.innerHeight - marginEdge) {
-      newTop = Math.max(marginEdge, window.innerHeight - rect.height - marginEdge);
-      cardElement.style.top = `${Math.round(newTop)}px`;
-    }
-
-    // If top edge is pushed off screen
-    if (newTop < marginEdge) {
-      cardElement.style.top = `${marginEdge}px`;
-    }
-  }
-
-  // Build card structure
-  function renderCardSkeleton() {
-    if (!cardElement) {
-      cardElement = document.createElement('div');
-      shadowRoot.appendChild(cardElement);
-    }
-
-    const themeClass = getEffectiveTheme();
-    cardElement.className = `sx-card ${themeClass}`;
-    applyFontScale();
-
-    cardElement.innerHTML = `
-      <div class="sx-header" title="Drag to move">
-        <div class="sx-tabs">
-          <button class="sx-tab-btn ${activeTab === 'define' ? 'active' : ''}" data-tab="define">Define</button>
-          <button class="sx-tab-btn ${activeTab === 'translate' ? 'active' : ''}" data-tab="translate">Translate</button>
-        </div>
-      </div>
-
-      <div class="sx-body">
-        <div class="sx-skeleton sx-skel-title"></div>
-        <div class="sx-skeleton sx-skel-line"></div>
-        <div class="sx-skeleton sx-skel-short"></div>
-      </div>
-
-      <div class="sx-footer">
-        <button class="sx-btn sx-footer-copy-btn">
-          <svg viewBox="0 0 24 24" class="sx-btn-icon">
-            <rect x="9" y="9" width="13" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/>
-            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" fill="none" stroke="currentColor" stroke-width="1.8"/>
-          </svg>
-          <span>Copy</span>
-        </button>
-      </div>
-
-      <!-- Interactive Resize Handles -->
-      <div class="sx-resize-handle sx-resize-r" title="Drag to resize width"></div>
-      <div class="sx-resize-handle sx-resize-b" title="Drag to resize height"></div>
-      <div class="sx-resize-handle sx-resize-br" title="Drag to resize">
-        <svg viewBox="0 0 6 6" class="sx-resize-grip">
-          <line x1="5" y1="1" x2="1" y2="5" stroke="currentColor" stroke-width="1.2"/>
-          <line x1="5" y1="3.5" x2="3.5" y2="5" stroke="currentColor" stroke-width="1.2"/>
-        </svg>
-      </div>
-    `;
-
-    // Prevent clicks inside card from bubbling to document
-    ['mousedown', 'mouseup', 'click'].forEach(evt => {
-      cardElement.addEventListener(evt, (e) => {
-        e.stopPropagation();
-      });
-    });
-
-    setupDraggableCard();
-    setupResizableCard();
-
-    // Tab buttons event listeners
-    cardElement.querySelectorAll('.sx-tab-btn').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const tab = btn.getAttribute('data-tab');
-        if (tab && tab !== activeTab) {
-          if (activeStreamTimer) {
-            clearInterval(activeStreamTimer);
-            activeStreamTimer = null;
-          }
-          if ('speechSynthesis' in window) {
-            window.speechSynthesis.cancel();
-          }
-          activeTab = tab;
-          updateTabButtons();
-          renderActiveView();
-        }
-      });
-    });
-
-    // Footer actions
-    const footerCopyBtn = cardElement.querySelector('.sx-footer-copy-btn');
-    footerCopyBtn?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      let textToCopy = '';
-
-      if (activeTab === 'translate') {
-        const streamSlot = cardElement.querySelector('.sx-trans-stream-slot');
-        if (cachedTranslationData?.translatedText) {
-          textToCopy = cachedTranslationData.translatedText;
-        } else if (streamSlot && streamSlot.textContent.trim()) {
-          textToCopy = streamSlot.textContent.trim();
-        } else {
-          textToCopy = currentSelectionText;
-        }
-      } else {
-        // Define view
-        const headline = cardElement.querySelector('.sx-original-headline')?.textContent.trim() || cachedDefinitionData?.word || currentSelectionText;
-        const transText = cardElement.querySelector('.sx-translation-text')?.textContent.trim() || cachedDefinitionData?.translation || '';
-        const defText = cardElement.querySelector('.sx-definition-preview')?.textContent.trim() || cachedDefinitionData?.meanings?.[0]?.definitions?.[0]?.definition || '';
-        
-        if (transText && transText !== '...') {
-          textToCopy = `${headline} - ${transText}${defText ? ' (' + defText + ')' : ''}`;
-        } else if (defText) {
-          textToCopy = `${headline}: ${defText}`;
-        } else {
-          textToCopy = headline;
-        }
-      }
-
-      copyToClipboard(textToCopy, footerCopyBtn);
-    });
-  }
-
-  function updateTabButtons() {
-    if (!cardElement) return;
-    cardElement.querySelectorAll('.sx-tab-btn').forEach(btn => {
-      btn.classList.toggle('active', btn.getAttribute('data-tab') === activeTab);
-    });
-  }
-
-  // Interactive Mouse Resize Handler for sides & corner
-  function setupResizableCard() {
-    if (!cardElement) return;
-    const handles = cardElement.querySelectorAll('.sx-resize-handle');
-
-    handles.forEach(handle => {
-      handle.addEventListener('mousedown', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        isDraggingCard = true;
-
-        const isRight = handle.classList.contains('sx-resize-r') || handle.classList.contains('sx-resize-br');
-        const isBottom = handle.classList.contains('sx-resize-b') || handle.classList.contains('sx-resize-br');
-
-        const startX = e.clientX;
-        const startY = e.clientY;
-        const startRect = cardElement.getBoundingClientRect();
-
-        cardElement.classList.add('is-resizing');
-
-        const onResizeMove = (ev) => {
-          if (ev.buttons === 0) {
-            onResizeUp();
-            return;
-          }
-          if (isRight) {
-            const deltaX = ev.clientX - startX;
-            const newW = Math.max(280, Math.min(window.innerWidth - startRect.left - 16, startRect.width + deltaX));
-            cardElement.style.width = `${newW}px`;
-            cardElement.classList.add('has-custom-size');
-          }
-          if (isBottom) {
-            const deltaY = ev.clientY - startY;
-            const newH = Math.max(160, Math.min(window.innerHeight - startRect.top - 16, startRect.height + deltaY));
-            cardElement.style.height = `${newH}px`;
-            cardElement.classList.add('has-custom-size');
-          }
-        };
-
-        const onResizeUp = () => {
-          cardElement.classList.remove('is-resizing');
-          window.removeEventListener('mousemove', onResizeMove);
-          window.removeEventListener('mouseup', onResizeUp);
-          document.removeEventListener('mousemove', onResizeMove);
-          document.removeEventListener('mouseup', onResizeUp);
-          setTimeout(() => {
-            isDraggingCard = false;
-          }, 100);
-        };
-
-        window.addEventListener('mousemove', onResizeMove);
-        window.addEventListener('mouseup', onResizeUp);
-        document.addEventListener('mousemove', onResizeMove);
-        document.addEventListener('mouseup', onResizeUp);
-      });
-    });
-  }
-
-  // macOS Window Dragging Behavior
-  function setupDraggableCard() {
-    if (!cardElement) return;
-    const header = cardElement.querySelector('.sx-header');
-    if (!header) return;
-
-    let isDragging = false;
-    let startX = 0;
-    let startY = 0;
-    let initialLeft = 0;
-    let initialTop = 0;
-    let moveHandler = null;
-    let upHandler = null;
-
-    const onMouseDown = (e) => {
-      if (e.target.closest('.sx-tab-btn') || e.target.closest('.sx-btn') || e.target.closest('a')) return;
-      isDragging = true;
-      isDraggingCard = true;
-      startX = e.clientX;
-      startY = e.clientY;
-      const rect = cardElement.getBoundingClientRect();
-      initialLeft = rect.left;
-      initialTop = rect.top;
-
-      cardElement.classList.add('is-dragging');
-
-      moveHandler = (ev) => {
-        if (!isDragging) return;
-        if (ev.buttons === 0) {
-          upHandler();
-          return;
-        }
-        const dx = ev.clientX - startX;
-        const dy = ev.clientY - startY;
-
-        let nl = initialLeft + dx;
-        let nt = initialTop + dy;
-
-        const cr = cardElement.getBoundingClientRect();
-        const maxLeft = window.innerWidth - cr.width - 16;
-        const maxTop = window.innerHeight - 40;
-
-        nl = Math.max(16, Math.min(nl, maxLeft));
-        nt = Math.max(16, Math.min(nt, maxTop));
-
-        cardElement.style.left = `${nl}px`;
-        cardElement.style.top = `${nt}px`;
-        cardElement.style.right = 'auto';
-        cardElement.style.bottom = 'auto';
-      };
-
-      upHandler = () => {
-        if (!isDragging) return;
-        isDragging = false;
-        cardElement.classList.remove('is-dragging');
-        if (moveHandler) {
-          window.removeEventListener('mousemove', moveHandler);
-          document.removeEventListener('mousemove', moveHandler);
-        }
-        window.removeEventListener('mouseup', upHandler);
-        document.removeEventListener('mouseup', upHandler);
-        setTimeout(() => {
-          isDraggingCard = false;
-        }, 100);
-      };
-
-      window.addEventListener('mousemove', moveHandler);
-      window.addEventListener('mouseup', upHandler);
-      document.addEventListener('mousemove', moveHandler);
-      document.addEventListener('mouseup', upHandler);
+const tmp = document.createElement('div');
+tmp.innerHTML = SX.DEFS + '<div class="layer"></div><div class="toast"></div>';
+root.append(...tmp.childNodes);
+    layer = root.querySelector('.layer');
+    toastEl = root.querySelector('.toast');
+    document.documentElement.appendChild(host);
+
+    // keep the page selection alive when clicking our UI
+    root.addEventListener('mousedown', (e) => {
+      const t = e.target;
+      if (t && t.closest && t.closest('input,select,textarea')) return;
       e.preventDefault();
-      e.stopPropagation();
+    });
+  }
+
+  function applyCfg() {
+    host.style.setProperty('--sx-speed', String(cfg.springSpeed || 1));
+  }
+
+  const paused = () => cfg.pausedDomains.includes(location.hostname);
+  const inHost = (e) => (e.composedPath ? e.composedPath().includes(host) : false);
+
+  /* ============================================================ EVENTS */
+  function bindEvents() {
+    document.addEventListener('mouseup', (e) => {
+      if (inHost(e)) return;
+      const g = { alt: e.altKey, dbl: e.detail >= 2 };
+      setTimeout(() => handleSelection(g), 12);
+    }, true);
+
+    document.addEventListener('keydown', (e) => {
+      if (inHost(e)) return;
+      if (e.key === 'Escape') {
+        if (st.card) closeCard(false);
+        else if (st.tb) closeAll();
+      }
+    }, true);
+
+    document.addEventListener('keyup', (e) => {
+      if (inHost(e) || cfg.trigger !== 'instant') return;
+      const kbSel = (e.shiftKey && /^Arrow|Home|End/.test(e.key)) || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a');
+      if (kbSel) setTimeout(() => handleSelection({ alt: false, dbl: false }), 160);
+    }, true);
+
+    window.addEventListener('resize', debounce(relayout, 120));
+    window.addEventListener('scroll', onScroll, { passive: true, capture: true });
+    try {
+      chrome.storage.onChanged.addListener(onStorage);
+      chrome.runtime.onMessage.addListener(onMessage);
+    } catch (e) { /* extension reloaded */ }
+  }
+
+  let isScrolling = false;
+  let scrollEndTimer = 0;
+
+  function onScroll() {
+    isScrolling = true;
+    clearTimeout(scrollEndTimer);
+    scrollEndTimer = setTimeout(() => {
+      isScrolling = false;
+    }, 150);
+
+    if (st.tb && st.tb.openState) {
+      st.tb.close();
+    }
+  }
+
+  function onStorage(changes, area) {
+    if (area !== 'local' || !changes[SX.KEYS.settings]) return;
+    const old = cfg;
+    cfg = SX.normalize(changes[SX.KEYS.settings].newValue);
+    applyCfg();
+    if (!cfg.enabled || paused()) { closeAll(); return; }
+    const toolbarChanged =
+      old.toolbarStyle !== cfg.toolbarStyle || JSON.stringify(old.spheres) !== JSON.stringify(cfg.spheres);
+    if (toolbarChanged && st.sel && st.tb) replaceToolbar(st.sel);
+    if (st.card && old.frost !== cfg.frost) applyFrost(st.card);
+  }
+
+  function onMessage(msg) {
+    if (!msg || msg.type !== 'sx-context-define' || !cfg.enabled) return;
+    const info = getSelectionInfo();
+    if (!info) return;
+    clearTimeout(st.clearTimer);
+    if (!st.card) { st.sel = info; replaceToolbar(info); }
+    else if (!sameSel(st.sel, info)) onNewSelection(info);
+    openCard(null);
+  }
+
+  /* ============================================================ SELECTION */
+  function rectDoc(r) {
+    return { l: r.left + scrollX, t: r.top + scrollY, w: r.width, h: r.height,
+             cx: r.left + scrollX + r.width / 2, cy: r.top + scrollY + r.height / 2 };
+  }
+
+  function getSelectionInfo() {
+    const s = window.getSelection();
+    if (!s || s.rangeCount === 0 || s.isCollapsed) return null;
+    const text = s.toString().replace(/\s+/g, ' ').trim();
+    if (!text || text.length > 600) return null;
+    const a = document.activeElement;
+    if (a && (a.isContentEditable || /^(INPUT|TEXTAREA)$/.test(a.tagName))) return null;
+    const range = s.getRangeAt(0);
+    let rects = [...range.getClientRects()].filter((r) => r.width > 1 && r.height > 1);
+    if (!rects.length) {
+      const b = range.getBoundingClientRect();
+      if (!b.width && !b.height) return null;
+      rects = [b];
+    }
+    return { text, f: rectDoc(rects[0]), l: rectDoc(rects[rects.length - 1]) };
+  }
+
+  function sameSel(a, b) {
+    return a && b && a.text === b.text && Math.abs(a.f.cx - b.f.cx) < 2 && Math.abs(a.f.cy - b.f.cy) < 2;
+  }
+
+  function wordCount(t) {
+    const n = t.trim().split(/\s+/).filter(Boolean).length;
+    const sc = SX.detectScript(t);
+    if (n === 1 && (sc === 'ja' || sc === 'zh-CN' || sc === 'ko') && t.length > 8) return 4;
+    return n;
+  }
+
+  function handleSelection(g) {
+    if (!cfg.enabled || paused()) return;
+    const info = getSelectionInfo();
+    if (!info) { scheduleClear(); return; }
+    const gated =
+      (cfg.trigger === 'alt' && !g.alt) ||
+      (cfg.trigger === 'dblclick' && !(g.dbl && !/\s/.test(info.text)));
+    if (gated) { scheduleClear(); return; }
+    clearTimeout(st.clearTimer);
+    if (sameSel(st.sel, info)) return;
+    onNewSelection(info);
+  }
+
+  function scheduleClear() {
+    clearTimeout(st.clearTimer);
+    st.clearTimer = setTimeout(() => {
+      if (!st.tb && !st.card) return;
+      if (st.card && st.card.detached) { // pinned HUD stays
+        if (st.tb) { st.tb.destroy(); st.tb = null; }
+        return;
+      }
+      closeAll();
+    }, 260); // delay so a double-click (click, then select) doesn't flash-close
+  }
+
+  function relayout() {
+    if (st.sel && st.tb) st.tb.place(st.sel, computeSides(st.sel, !!st.card).tb, false);
+    if (st.card && !st.card.detached) placeCard(false);
+  }
+
+  /* ============================================================ SIDES / PLACEMENT */
+  function computeSides(info, cardOpen) {
+    const vh = window.innerHeight;
+    const top = info.f.t - scrollY;
+    const bot = info.l.t + info.l.h - scrollY;
+    const radial = cfg.toolbarStyle === 'radial';
+    let tb = top > (radial ? 235 : 125) ? 'above' : 'below';
+    if (!cardOpen) return { tb, card: null, extra: 0 };
+    let card = (top + bot) / 2 > vh * 0.65 && top > 300 ? 'above' : 'below'; // bottom-35% flip
+    let extra = 0;
+    if (card === 'above') tb = 'below';
+    else if (tb === 'below') extra = radial ? 82 : 108;
+    return { tb, card, extra };
+  }
+
+  /* ============================================================ TOOLBAR */
+  const activeIds = () => cfg.spheres.filter((s) => s.on).map((s) => s.id);
+
+  function glide(el) {
+    el.classList.add('glide');
+    clearTimeout(el._g);
+    el._g = setTimeout(() => el.classList.remove('glide'), 650);
+  }
+
+  function buildToolbar(info, side) {
+    return cfg.toolbarStyle === 'radial' ? buildRadial(info, side) : buildPill(info, side);
+  }
+
+  /* ---------- PILL: container expands first, icons bloom after ---------- */
+  function buildPill(info, side) {
+    const ids = activeIds();
+    const W = Math.max(ids.length, 1) * 70 + 34;
+    const el = document.createElement('div');
+    el.className = 'tb pillmode pre';
+    el.style.setProperty('--W', W + 'px');
+    el.innerHTML =
+      `<div class="pill"><div class="glyph">${SX.STAR}</div><div class="items">` +
+      ids.map((id) =>
+        `<button class="sph" data-id="${id}" type="button"><span class="orb">${SX.sphere(id)}</span>` +
+        `<span class="lbl">${SX.SPHERE_LABELS[id]}</span><i class="bar"></i></button>`).join('') +
+      `</div></div><svg class="tail" viewBox="0 0 24 11"><path d="M0 0H24L14.3 9.2Q12 11.3 9.7 9.2Z"/></svg>`;
+    el.querySelectorAll('.sph').forEach((b, i) => b.style.setProperty('--i', i));
+    layer.appendChild(el);
+
+    const t = { kind: 'pill', el, W, side, openState: false, timer: 0 };
+    const pill = el.querySelector('.pill');
+
+    t.place = (inf, sd, anim) => {
+      t.side = sd;
+      const vw = document.documentElement.clientWidth;
+      const cxv = inf.f.cx - scrollX;
+      const leftV = clamp(cxv - W / 2, 8, Math.max(8, vw - W - 8));
+      const tailX = clamp(cxv - leftV, 22, W - 22);
+      if (anim) glide(el);
+      el.style.left = leftV + scrollX + 'px';
+      el.style.top = (sd === 'above' ? inf.f.t - 14 - 10 - 88 : inf.l.t + inf.l.h + 14 + 10) + 'px';
+      el.style.setProperty('--tail-x', tailX + 'px');
+      el.classList.toggle('below', sd === 'below');
     };
+    t.open = () => { clearTimeout(t.timer); el.classList.add('open'); t.openState = true; };
+    t.close = () => { el.classList.remove('open'); t.openState = false; };
+    t.dock = (on) => el.classList.toggle('dock', on);
+    t.setActive = (id) => el.querySelectorAll('.sph').forEach((b) => b.classList.toggle('active', b.dataset.id === id));
+    t.setHint = (id) => el.querySelectorAll('.sph').forEach((b) => b.classList.toggle('hint', b.dataset.id === id));
+    t.destroy = () => { clearTimeout(t.timer); el.classList.add('pre'); setTimeout(() => el.remove(), 230); };
 
-    if (header._selectxMouseDown) {
-      header.removeEventListener('mousedown', header._selectxMouseDown);
-    }
-    header._selectxMouseDown = onMouseDown;
-    header.addEventListener('mousedown', onMouseDown);
+    pill.addEventListener('pointerenter', () => {
+      if (isScrolling) return;
+      clearTimeout(t.timer);
+      t.open();
+    });
+    pill.addEventListener('pointermove', () => {
+      if (isScrolling || t.openState) return;
+      clearTimeout(t.timer);
+      t.open();
+    });
+    pill.addEventListener('pointerleave', () => {
+      clearTimeout(t.timer);
+      t.timer = setTimeout(() => t.close(), 200);
+    });
+    pill.addEventListener('click', (e) => {
+      const b = e.target.closest('.sph');
+      if (b) { if (t.openState) onAction(b.dataset.id); } else t.open(); // tap-to-open on touch
+    });
+
+    t.place(info, side, false);
+    requestAnimationFrame(() => requestAnimationFrame(() => el.classList.remove('pre')));
+    return t;
   }
 
-  function fetchCardData() {
-    const t = currentSelectionText;
-    if (activeTab === 'define') {
-      fetchDefinition(t);
+  /* ---------- RADIAL: glass bubble, spheres fan out on an arc ---------- */
+  function radialOrder(ids) {
+    const ref = ['share', 'copy', 'listen', 'define', 'translate', 'search', 'save']; // matches the reference artwork
+    const dflt = SX.DEFAULT_ORDER.filter((x) => ids.includes(x));
+    return ids.join() === dflt.join() ? ref.filter((x) => ids.includes(x)) : ids;
+  }
+
+  function buildRadial(info, side) {
+    const R = 118;
+    const ids = radialOrder(activeIds());
+    const n = ids.length;
+    const ang = (i) => (n > 1 ? 172 + i * (196 / (n - 1)) : 270);
+    const rad = (a) => (a * Math.PI) / 180;
+    const spokes = ids.map((_, i) =>
+      `<line x1="0" y1="0" x2="${(R * Math.cos(rad(ang(i)))).toFixed(1)}" y2="${(R * Math.sin(rad(ang(i)))).toFixed(1)}"/>`).join('');
+
+    const el = document.createElement('div');
+    el.className = 'rad pre';
+    el.innerHTML =
+      `<div class="hit"></div><div class="aura"></div>` +
+      `<svg class="guides" viewBox="-200 -200 400 400"><g class="gv">` +
+      `<circle r="${R}" fill="none" stroke="#b8d4f4" stroke-width="1.4" opacity=".6"/>` +
+      `<circle r="64" fill="none" stroke="#d5e5fa" stroke-width="1.2" opacity=".55"/>` +
+      `<g stroke="#d0e2f8" stroke-width="1.2" opacity=".5">${spokes}</g></g></svg>` +
+      ids.map((id) => `<div class="sat" data-id="${id}">${SX.sphere(id)}<div class="tip">${SX.SPHERE_LABELS[id]}</div></div>`).join('') +
+      `<div class="bubble">${SX.bubbleSvg()}</div>`;
+    const sats = [...el.querySelectorAll('.sat')];
+    sats.forEach((s, i) => { s.style.setProperty('--i', i); s.style.setProperty('--n', n - 1); });
+    layer.appendChild(el);
+
+    const t = { kind: 'radial', el, side, openState: false, timer: 0 };
+    const defaultFeat = ids.includes('define') ? 'define' : ids[0];
+    const feat = (id) => sats.forEach((s) => s.classList.toggle('feat', s.dataset.id === id));
+
+    t.place = (inf, sd, anim) => {
+      t.side = sd;
+      const vw = document.documentElement.clientWidth;
+      const m = R + 40;
+      const cxv = vw < 2 * m ? vw / 2 : clamp(inf.f.cx - scrollX, m, vw - m);
+      const cy = sd === 'above' ? inf.f.t - 14 - 23 : inf.l.t + inf.l.h + 14 + 23;
+      if (anim) glide(el);
+      el.style.left = cxv + scrollX + 'px';
+      el.style.top = cy + 'px';
+      el.classList.toggle('below', sd === 'below');
+      sats.forEach((s, i) => {
+        const a = rad(ang(i));
+        const y = R * Math.sin(a) * (sd === 'below' ? -1 : 1);
+        s.style.setProperty('--tx', (R * Math.cos(a)).toFixed(1) + 'px');
+        s.style.setProperty('--ty', y.toFixed(1) + 'px');
+      });
+    };
+    t.open = () => { clearTimeout(t.timer); el.classList.add('open'); t.openState = true; feat(defaultFeat); };
+    t.close = () => { el.classList.remove('open'); t.openState = false; feat(null); };
+    t.dock = (on) => el.classList.toggle('dock', on);
+    t.setActive = (id) => sats.forEach((s) => s.classList.toggle('act', s.dataset.id === id));
+    t.setHint = () => {};
+    t.destroy = () => { clearTimeout(t.timer); el.classList.remove('open'); el.classList.add('pre'); setTimeout(() => el.remove(), 230); };
+
+    el.querySelectorAll('.bubble,.hit,.sat').forEach((n2) => {
+      n2.addEventListener('pointerenter', () => {
+        if (isScrolling) return;
+        clearTimeout(t.timer);
+        t.open();
+      });
+      n2.addEventListener('pointermove', () => {
+        if (isScrolling || t.openState) return;
+        clearTimeout(t.timer);
+        t.open();
+      });
+      n2.addEventListener('pointerleave', () => {
+        clearTimeout(t.timer);
+        t.timer = setTimeout(t.close, 240);
+      });
+    });
+    el.querySelector('.bubble').addEventListener('click', () => t.open());
+    sats.forEach((s) => {
+      s.addEventListener('pointerenter', () => feat(s.dataset.id));
+      s.addEventListener('click', () => onAction(s.dataset.id));
+    });
+
+    t.place(info, side, false);
+    requestAnimationFrame(() => requestAnimationFrame(() => el.classList.remove('pre')));
+    return t;
+  }
+
+  function replaceToolbar(info) {
+    if (st.tb) st.tb.destroy();
+    const sides = computeSides(info, !!st.card);
+    st.tb = buildToolbar(info, sides.tb);
+    st.tb.setHint(wordCount(info.text) > 3 ? 'translate' : null); // smart auto-routing hint
+    if (st.card) {
+      st.tb.dock(true);
+      st.tb.setActive(st.card.mode === 'dict' ? 'define' : 'translate');
+    }
+  }
+
+  /* ============================================================ ACTIONS */
+  function onAction(id) {
+    const info = st.sel;
+    if (!info) return;
+    switch (id) {
+      case 'define': openCard(null); break;
+      case 'translate': openCard('translate'); break;
+      case 'search': {
+        const eng = SX.SEARCH[cfg.searchEngine] || SX.SEARCH.google;
+        send({ type: 'search', url: eng.url + encodeURIComponent(info.text) });
+        break;
+      }
+      case 'copy': copyText(info.text).then(() => toast('Copied to clipboard')); break;
+      case 'listen': speak(info.text, langOf(info.text), null); break;
+      case 'share': doShare(info); break;
+      case 'save': saveSelection(info); break;
+    }
+    if (st.tb) {
+      setTimeout(() => st.tb && st.tb.close(), 160);
+    }
+  }
+
+  const langOf = (t) => {
+    const c = SX.detectScript(t);
+    return c ? SX.langByCode(c).tts : 'en-US';
+  };
+
+  function speak(text, lang, btn) {
+    if (btn) { btn.classList.add('speaking'); setTimeout(() => btn.classList.remove('speaking'), 1100); }
+    try {
+      speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = lang;
+      u.rate = cfg.ttsSpeed || 1;
+      speechSynthesis.speak(u);
+    } catch (e) { /* speech unavailable */ }
+  }
+
+  async function copyText(t) {
+    try { await navigator.clipboard.writeText(t); }
+    catch (e) {
+      const ta = document.createElement('textarea');
+      ta.value = t; ta.style.cssText = 'position:fixed;opacity:0;top:0;left:0';
+      document.body.appendChild(ta); ta.select();
+      try { document.execCommand('copy'); } catch (e2) { /* ignore */ }
+      ta.remove();
+    }
+  }
+
+  async function doShare(info) {
+    const data = { title: document.title, text: info.text, url: location.href };
+    if (navigator.share) {
+      try { await navigator.share(data); return; }
+      catch (e) { if (e && e.name === 'AbortError') return; }
+    }
+    await copyText(`“${info.text}” — ${document.title} (${location.href})`);
+    toast('Citation link copied');
+  }
+
+  function toast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add('show');
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => toastEl.classList.remove('show'), 1900);
+  }
+
+  /* ---------- Vault ---------- */
+  function entryFrom(word, d, idx) {
+    const m = d.meanings[idx] || d.meanings[0] || {};
+    const pt = (m.pos && d.tr.posTr && d.tr.posTr[m.pos]) || { text: d.tr.text, roman: d.tr.roman };
+    return {
+      id: SX.vaultId(word, d.tr.lang || cfg.targetLang),
+      word,
+      tr: d.foreign ? d.tr.text : pt.text,
+      roman: d.foreign ? d.tr.srcRoman : pt.roman,
+      lang: d.tr.lang || cfg.targetLang,
+      pos: m.pos || '',
+      phonetic: d.phonetic || '',
+      definition: (m.defs && m.defs[0]) || '',
+      example: m.example || '',
+      exampleTr: m.exTr || '',
+      url: location.href,
+      title: document.title,
+      ts: Date.now()
+    };
+  }
+
+  async function saveSelection(info) {
+    const c = st.card;
+    let d = c && c.word === info.text && c.mode === 'dict' && c.data && c.data.ok ? c.data : null;
+    if (!d) {
+      toast('Saving…');
+      const script = cfg.autoDetect ? SX.detectScript(info.text) : null;
+      d = await send({ type: 'lookup', text: info.text, tl: cfg.targetLang, foreign: !!script && wordCount(info.text) <= 3 });
+    }
+    if (!d || !d.ok) { toast('Could not save. Check your connection.'); return; }
+    await SX.vaultSave(entryFrom(info.text, d, c && c.word === info.text ? c.posIdx : 0));
+    toast(`Saved “${short(info.text, 22)}” to Vault`);
+    if (c && c.word === info.text) { c.saved = true; const s = c.el.querySelector('.o-star'); if (s) s.classList.add('on'); }
+  }
+
+  async function toggleStar() {
+    const c = st.card;
+    if (!c || !c.data || !c.data.ok) return;
+    const lang = c.data.tr.lang || cfg.targetLang;
+    if (c.saved) {
+      await SX.vaultRemove(SX.vaultId(c.word, lang));
+      c.saved = false; toast('Removed from Vault');
     } else {
-      fetchTranslation(t);
+      await SX.vaultSave(entryFrom(c.word, c.data, c.posIdx));
+      c.saved = true; toast('Saved to Vault');
     }
+    const s = c.el.querySelector('.o-star');
+    if (s) s.classList.toggle('on', c.saved);
   }
 
-  function renderLoadingView() {
-    if (!cardElement) return;
-    const body = cardElement.querySelector('.sx-body');
-    if (body) {
-      body.innerHTML = `
-        <div class="sx-skeleton sx-skel-title"></div>
-        <div class="sx-skeleton sx-skel-line"></div>
-        <div class="sx-skeleton sx-skel-short"></div>
-      `;
-    }
+  /* ============================================================ SPATIAL PHYSICS ENGINE */
+  function onNewSelection(info) {
+    const prev = st.sel;
+    st.sel = info;
+    const c = st.card;
+    if (!c) { replaceToolbar(info); return; }
+    if (c.detached) { rule3(info); return; }
+    const dist = Math.hypot(info.f.cx - prev.f.cx, info.f.cy - prev.f.cy);
+    if (dist > cfg.glideThreshold) rule1(info);
+    else rule2(prev, info);
   }
 
-  function renderActiveView() {
-    if (!cardElement) return;
-    if (activeTab === 'define') {
-      if (cachedDefinitionData) {
-        renderDefinitionView(cachedDefinitionData);
-      } else {
-        renderLoadingView();
-        fetchDefinition(currentSelectionText);
-      }
-    } else {
-      if (cachedTranslationData) {
-        renderTranslationView(cachedTranslationData);
-      } else {
-        renderLoadingView();
-        fetchTranslation(currentSelectionText);
-      }
-    }
+  /* Rule 1: distant word -> reverse-vacuum implode + fresh Frame-1 bubble */
+  function rule1(info) {
+    closeCard(true);
+    replaceToolbar(info);
   }
 
-  // Fast Definition Fetch
-  function fetchDefinition(word) {
-    const rawFirstWord = word.split(/\s+/)[0].trim();
-    const cleanWord = rawFirstWord.replace(/[^a-zA-Z\u0900-\u097F-]/g, '').toLowerCase();
-
-    if (!cleanWord) {
-      activeTab = 'translate';
-      updateTabButtons();
-      fetchTranslation(word);
-      return;
-    }
-
-    const selectionAtStart = currentSelectionText;
-
-    if (localDefCache.has(cleanWord)) {
-      cachedDefinitionData = localDefCache.get(cleanWord);
-      if (activeTab === 'define') renderDefinitionView(cachedDefinitionData);
-      return;
-    }
-
-    renderLoadingView();
-
-    chrome.runtime.sendMessage({ type: 'DEFINE', word: cleanWord }, (response) => {
-      if (!cardElement || !shadowRoot || !shadowRoot.contains(cardElement)) return;
-      if (chrome.runtime.lastError || currentSelectionText !== selectionAtStart) return;
-
-      if (response?.success && response.data?.length > 0) {
-        cachedDefinitionData = response.data[0];
-        localDefCache.set(cleanWord, cachedDefinitionData);
-
-        if (activeTab === 'define') {
-          renderDefinitionView(cachedDefinitionData);
-        }
-
-        // Parallel translation
-        chrome.runtime.sendMessage({
-          type: 'TRANSLATE',
-          text: rawFirstWord,
-          targetLang: preferredLang || 'hi'
-        }, (transRes) => {
-          if (chrome.runtime.lastError || currentSelectionText !== selectionAtStart) return;
-          if (transRes?.success) {
-            cachedDefinitionData.translation = transRes.translatedText;
-            if (activeTab === 'define' && shadowRoot.contains(cardElement)) {
-              renderDefinitionView(cachedDefinitionData);
-            }
-          }
-        });
-      } else {
-        handleFallbackTranslation(word, "No dictionary definition found. Showing translation:");
-      }
-    });
+  /* Rule 2: adjacent word -> magnetic glide with inertial tilt, content cross-fades */
+  function rule2(prev, info) {
+    const c = st.card;
+    const dir = info.f.cx >= prev.f.cx ? 'r' : 'l';
+    const sides = computeSides(info, true);
+    st.tb.place(info, sides.tb, true);
+    c.posEl.classList.add('glide');
+    placeCard(true);
+    clearTimeout(c._gt);
+    c._gt = setTimeout(() => c.posEl.classList.remove('glide'), 650);
+    c.el.classList.add(dir === 'r' ? 'tilt-r' : 'tilt-l');
+    setTimeout(() => c.el.classList.remove('tilt-r', 'tilt-l'), 240);
+    loadWord(info.text, { push: true, mode: wordCount(info.text) > 3 ? 'translate' : 'dict' });
   }
 
-  function handleFallbackTranslation(text, notice) {
-    const selectionAtStart = currentSelectionText;
-    chrome.runtime.sendMessage({
-      type: 'TRANSLATE',
-      text: text,
-      targetLang: preferredLang || 'hi'
-    }, (transRes) => {
-      if (!cardElement || !shadowRoot || !shadowRoot.contains(cardElement)) return;
-      if (currentSelectionText !== selectionAtStart) return;
-      if (chrome.runtime.lastError) {
-        renderErrorView("Failed to fetch translation.");
-        return;
-      }
-
-      activeTab = 'translate';
-      updateTabButtons();
-      cachedTranslationData = transRes?.success ? transRes : null;
-      renderTranslationView(cachedTranslationData, notice);
-    });
+  /* Rule 3: detached HUD -> never teleport; new bubble at the word, card pulses + updates */
+  function rule3(info) {
+    const c = st.card;
+    replaceToolbar(info);
+    c.el.classList.remove('pulse');
+    void c.el.offsetWidth;
+    c.el.classList.add('pulse');
+    setTimeout(() => c.el.classList.remove('pulse'), 600);
+    loadWord(info.text, { push: true, mode: wordCount(info.text) > 3 ? 'translate' : 'dict' });
   }
 
-  function fetchTranslation(text) {
-    if (!text) return;
-    const selectionAtStart = currentSelectionText;
-    const cacheKey = `${text}:${preferredLang}`;
-
-    if (localTransCache.has(cacheKey)) {
-      cachedTranslationData = localTransCache.get(cacheKey);
-      if (activeTab === 'translate') renderTranslationView(cachedTranslationData);
-      return;
-    }
-
-    renderLoadingView();
-
-    chrome.runtime.sendMessage({
-      type: 'TRANSLATE',
-      text: text,
-      targetLang: preferredLang || 'hi',
-      sourceLang: 'auto'
-    }, (res) => {
-      if (!cardElement || !shadowRoot || !shadowRoot.contains(cardElement)) return;
-      if (currentSelectionText !== selectionAtStart) return;
-
-      if (chrome.runtime.lastError) {
-        if (activeTab === 'translate') renderErrorView(chrome.runtime.lastError.message);
-        return;
-      }
-
-      if (res?.success) {
-        cachedTranslationData = res;
-        localTransCache.set(cacheKey, res);
-        if (activeTab === 'translate') renderTranslationView(res);
-      } else {
-        if (activeTab === 'translate') renderErrorView(res?.error || "Translation failed. Check network or API limit.");
-      }
-    });
+  /* Rule 4: liquid height morph (used whenever card content changes) */
+  function morph(c, fn) {
+    const w = c.well;
+    if (c.min) { fn(); return; }
+    const h0 = w.offsetHeight;
+    w.style.height = h0 + 'px';
+    fn();
+    w.style.height = 'auto';
+    const h1 = w.offsetHeight;
+    w.style.height = h0 + 'px';
+    void w.offsetHeight;
+    w.style.height = h1 + 'px';
+    clearTimeout(c._mt);
+    c._mt = setTimeout(() => { w.style.height = ''; }, 340);
   }
 
-  // Render Definition View
-  function renderDefinitionView(data) {
-    if (!cardElement) return;
-    const body = cardElement.querySelector('.sx-body');
-    if (!body) return;
-
-    const word = data.word || currentSelectionText;
-    let audioUrl = data.phonetics?.find(p => p.audio)?.audio || '';
-    if (audioUrl.startsWith('http://')) audioUrl = audioUrl.replace('http://', 'https://');
-
-    const firstMeaning = data.meanings?.[0];
-    const pos = firstMeaning?.partOfSpeech || 'general';
-    const defs = (firstMeaning?.definitions || []).slice(0, 2);
-    const langName = LANG_NAMES[preferredLang] || preferredLang.toUpperCase();
-
-    body.innerHTML = `
-      <div class="sx-section-block">
-        <div class="sx-section-header">
-          <span class="sx-section-label">ORIGINAL</span>
-          <div class="sx-speaker-wrap">
-            ${audioUrl ? `
-              <button class="sx-speaker-icon-btn sx-play-audio-btn" title="Pronounce">
-                <svg viewBox="0 0 24 24" class="sx-speaker-svg">
-                  <path d="M11 5L6 9H2v6h4l5 4V5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-                  <path d="M15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-                </svg>
-              </button>
-            ` : `
-              <button class="sx-speaker-icon-btn sx-speak-btn" title="Speak">
-                <svg viewBox="0 0 24 24" class="sx-speaker-svg">
-                  <path d="M11 5L6 9H2v6h4l5 4V5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-                  <path d="M15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-                </svg>
-              </button>
-            `}
+  /* ============================================================ CARD */
+  function cardShell() {
+    return `<div class="card">
+      <svg class="ptr" viewBox="0 0 24 11"><path d="M0 11H24L14.3 1.8Q12 -.3 9.7 1.8Z"/></svg>
+      <div class="shell">
+        <div class="topbar">
+          <div class="tabs">
+            <button class="tab on" data-tab="dict" type="button">${SX.UI.book()}<span>Dictionary</span></button>
+            <button class="tab" data-tab="translate" type="button">${SX.UI.translate()}<span>Translate</span></button>
+          </div>
+          <div class="wctl">
+            <button class="wbtn" data-act="qs" type="button" title="Quick settings">${SX.UI.gear}</button>
+            <button class="wbtn" data-act="min" type="button" title="Minimize">${SX.UI.minus}</button>
+            <button class="wbtn" data-act="close" type="button" title="Close">${SX.UI.close}</button>
           </div>
         </div>
-        <div class="sx-original-headline">${escapeHtml(word)}</div>
+        <div class="well"><i class="caustic c1"></i><i class="caustic c2"></i><div class="wc"></div></div>
       </div>
-
-      <div class="sx-hairline-sep"></div>
-
-      <div class="sx-section-block">
-        <div class="sx-section-header">
-          <span class="sx-section-label sx-blue-label">${escapeHtml(langName.toUpperCase())} TRANSLATION</span>
-        </div>
-        <div class="sx-translation-text">${escapeHtml(data.translation || '...')}</div>
-      </div>
-
-      ${defs.length > 0 ? `
-        <div class="sx-meaning-drawer">
-          <span class="sx-pos-tag">${escapeHtml(pos)}</span>
-          <p class="sx-definition-preview">${escapeHtml(defs[0].definition)}</p>
-        </div>
-      ` : ''}
-    `;
-
-    if (audioUrl) {
-      body.querySelector('.sx-play-audio-btn')?.addEventListener('click', (ev) => {
-        animateAudioWave(ev.currentTarget);
-        playAudio(audioUrl);
-      });
-    } else {
-      body.querySelector('.sx-speak-btn')?.addEventListener('click', (ev) => {
-        animateAudioWave(ev.currentTarget);
-        speakText(word, 'en-US');
-      });
-    }
-
-    requestAnimationFrame(() => {
-      clampCardToViewport();
-    });
+     <div class="qs"></div>
+    </div>`;
   }
 
-  // Progressive word-by-word streaming that naturally grows the card height as words appear
-  let activeStreamTimer = null;
-
-  function streamTextIntoElement(containerEl, text) {
-    if (activeStreamTimer) {
-      clearInterval(activeStreamTimer);
-      activeStreamTimer = null;
-    }
-
-    containerEl.innerHTML = '';
-    const words = text.split(/\s+/).filter(Boolean);
-
-    // Single words / short phrases (<= 4 words): instant smooth reveal
-    if (words.length <= 4) {
-      containerEl.innerHTML = `<span class="sx-stream-instant">${escapeHtml(text)}</span>`;
-      requestAnimationFrame(() => clampCardToViewport());
-      return;
-    }
-
-    // Progressively inject words in rapid sequence so card height physically expands as text fills in
-    let wordIndex = 0;
-    const intervalMs = 28; // ~35 words per second
-
-    activeStreamTimer = setInterval(() => {
-      if (wordIndex >= words.length) {
-        clearInterval(activeStreamTimer);
-        activeStreamTimer = null;
-        clampCardToViewport();
-        return;
-      }
-
-      const w = words[wordIndex];
-      const span = document.createElement('span');
-      span.className = 'sx-stream-word sx-word-revealed';
-      span.textContent = w;
-      containerEl.appendChild(span);
-
-      if (wordIndex < words.length - 1) {
-        containerEl.appendChild(document.createTextNode(' '));
-      }
-
-      wordIndex++;
-
-      // Every 3 words, gently check viewport clamp so card never overflows screen
-      if (wordIndex % 4 === 0) {
-        clampCardToViewport();
-      }
-    }, intervalMs);
+  function applyFrost(c) {
+    const fr = SX.FROST[cfg.frost] || SX.FROST.silk;
+    c.el.style.setProperty('--sx-blur', fr.blur + 'px');
+    c.el.style.setProperty('--sx-alpha', String(fr.alpha));
   }
 
-  // Render Translation View: TRANSLATION ON TOP, ORIGINAL BELOW
-  function renderTranslationView(res, fallbackNotice = "", customLangName = null) {
-    const body = cardElement.querySelector('.sx-body');
-    if (!body) return;
-
-    const original = currentSelectionText;
-    const translated = res?.translatedText || "Translation unavailable";
-    const targetLangName = customLangName || LANG_NAMES[preferredLang] || preferredLang.toUpperCase();
-
-    body.innerHTML = `
-      ${fallbackNotice ? `<div class="sx-fallback-msg">${escapeHtml(fallbackNotice)}</div>` : ''}
-      
-      <!-- 1. TRANSLATION (PRIMARY FOCUS - CLEAN & PROMINENT) -->
-      <div class="sx-section-block sx-trans-primary-block">
-        <div class="sx-section-header">
-          <span class="sx-section-label sx-blue-label">${escapeHtml(targetLangName.toUpperCase())} TRANSLATION</span>
-          <button class="sx-speaker-icon-btn sx-listen-trans-btn" title="Listen translation">
-            <svg viewBox="0 0 24 24" class="sx-speaker-svg">
-              <path d="M11 5L6 9H2v6h4l5 4V5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-              <path d="M15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-            </svg>
-          </button>
-        </div>
-        <div class="sx-translation-text sx-trans-stream-slot"></div>
-      </div>
-
-      <!-- 2. ORIGINAL BELOW (OPTION A: REVEALED NATURALLY ON SCROLL DOWN) -->
-      <div class="sx-hairline-sep sx-scroll-sep"></div>
-
-      <div class="sx-section-block sx-original-scroll-block">
-        <div class="sx-section-header">
-          <span class="sx-section-label sx-subdued-label">ORIGINAL</span>
-          <button class="sx-speaker-icon-btn sx-listen-orig-btn" title="Listen original">
-            <svg viewBox="0 0 24 24" class="sx-speaker-svg">
-              <path d="M11 5L6 9H2v6h4l5 4V5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-              <path d="M15.54 8.46a5 5 0 0 1 0 7.07" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-            </svg>
-          </button>
-        </div>
-        <div class="sx-original-subdued-text">${escapeHtml(original)}</div>
-      </div>
-    `;
-
-    // Stream translation into top slot
-    const streamSlot = body.querySelector('.sx-trans-stream-slot');
-    if (streamSlot) {
-      streamTextIntoElement(streamSlot, translated);
-    }
-
-    // Audio handlers
-    body.querySelector('.sx-listen-orig-btn')?.addEventListener('click', (ev) => {
-      animateAudioWave(ev.currentTarget);
-      speakText(original, 'en-US');
-    });
-
-    // Ensure entire card is clamped within visible viewport
-    requestAnimationFrame(() => {
-      clampCardToViewport();
-    });
-
-    body.querySelector('.sx-listen-trans-btn')?.addEventListener('click', (ev) => {
-      animateAudioWave(ev.currentTarget);
-      const speechLang = LANG_SPEECH_MAP[preferredLang] || preferredLang;
-      speakText(translated, speechLang);
-    });
-  }
-
-  function animateAudioWave(btn) {
-    if (!btn) return;
-    btn.classList.add('is-playing');
-    setTimeout(() => {
-      btn.classList.remove('is-playing');
-    }, 1200);
-  }
-
-  function playAudio(url) {
-    try {
-      if (currentAudio) currentAudio.pause();
-      currentAudio = new Audio(url);
-      currentAudio.play().catch(() => {});
-    } catch (e) {}
-  }
-
-  function renderErrorView(msg) {
-    const body = cardElement.querySelector('.sx-body');
-    if (!body) return;
-    body.innerHTML = `
-      <div style="text-align:center; padding: 28px 12px;">
-        <p style="font-weight: 600; color: #ff3b30; margin-bottom: 6px;">Unable to Load</p>
-        <p style="font-size: 12px; color: #666666; margin-bottom: 14px;">${escapeHtml(msg)}</p>
-        <button class="sx-btn sx-retry-btn" style="margin: 0 auto;">Try Again</button>
-      </div>
-    `;
-    body.querySelector('.sx-retry-btn')?.addEventListener('click', fetchCardData);
-  }
-
-  function speakText(text, lang = 'en-US') {
-    if ('speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.rate = 0.95;
-
-      // Select matching voice or base language fallback
-      const voices = window.speechSynthesis.getVoices ? window.speechSynthesis.getVoices() : [];
-      if (voices.length > 0) {
-        const langBase = lang.split('-')[0].toLowerCase();
-        const bestVoice = voices.find(v => v.lang.toLowerCase() === lang.toLowerCase()) ||
-                          voices.find(v => v.lang.toLowerCase().startsWith(langBase));
-        if (bestVoice) {
-          utterance.voice = bestVoice;
-          utterance.lang = bestVoice.lang;
-        } else {
-          utterance.lang = lang;
-        }
-      } else {
-        utterance.lang = lang;
-      }
-
-      window.speechSynthesis.speak(utterance);
-    }
-  }
-
-  // Apple-style Copy Feedback with Bulletproof Clipboard Handling
-  function copyToClipboard(text, btnElement) {
-    if (!text) return;
-
-    const done = () => {
-      if (!btnElement) return;
-      btnElement.classList.add('is-copied');
-      const span = btnElement.querySelector('span');
-      const orig = span ? span.textContent : 'Copy';
-      if (span) span.textContent = 'Copied!';
-
-      setTimeout(() => {
-        btnElement.classList.remove('is-copied');
-        if (span) span.textContent = orig;
-      }, 1500);
+  function createCard() {
+    const posEl = document.createElement('div');
+    posEl.className = 'cardpos';
+    posEl.innerHTML = cardShell();
+    layer.appendChild(posEl);
+    const el = posEl.querySelector('.card');
+    const c = {
+      posEl, el, well: el.querySelector('.well'), wc: el.querySelector('.wc'), qs: el.querySelector('.qs'),
+      mode: 'dict', word: '', data: null, posIdx: 0, history: [], detached: false, side: 'below',
+      min: false, saved: false, req: 0, scale: clamp(cfg.scale, 0.62, 1.35)
     };
+    el.style.setProperty('--sx-scale', String(c.scale));
+    applyFrost(c);
+    st.card = c;
+    wireCard(c);
+    return c;
+  }
 
-    // Primary: Modern Async Clipboard API
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      navigator.clipboard.writeText(text)
-        .then(done)
-        .catch(() => fallbackCopy(text, done));
+  function openCard(forceMode) {
+    const info = st.sel;
+    if (!info) return;
+    const mode = forceMode || (wordCount(info.text) > 3 ? 'translate' : 'dict');
+    let c = st.card;
+    const fresh = !c;
+    if (fresh) c = createCard();
+    const sides = computeSides(info, true);
+    if (st.tb && st.tb.side !== sides.tb) st.tb.place(info, sides.tb, true);
+    if (!c.detached) placeCard(false);
+    if (fresh) requestAnimationFrame(() => requestAnimationFrame(() => c.el.classList.add('in')));
+    if (st.tb) { st.tb.dock(true); if (st.tb.openState) st.tb.close(); }
+    loadWord(info.text, { mode });
+  }
+
+  function closeCard(imp) {
+    const c = st.card;
+    if (!c) return;
+    st.card = null;
+    c.el.classList.remove('in');
+    if (imp) c.el.classList.add('imp');
+    if (st.tb) { st.tb.dock(false); st.tb.setActive(null); }
+    setTimeout(() => c.posEl.remove(), imp ? 190 : 360);
+  }
+
+  function closeAll() {
+    closeCard(false);
+    if (st.tb) { st.tb.destroy(); st.tb = null; }
+    st.sel = null;
+  }
+
+  function placeCard() {
+    const c = st.card, info = st.sel;
+    if (!c || !info || c.detached) return;
+    const sides = computeSides(info, true);
+    c.side = sides.card;
+    const vw = document.documentElement.clientWidth;
+    const w = c.el.offsetWidth;
+    const cxv = info.l.cx - scrollX;
+    const leftV = clamp(cxv - w / 2, 8, Math.max(8, vw - w - 8));
+    const px = clamp(cxv - leftV, 28, w - 28);
+    c.posEl.style.left = leftV + scrollX + 'px';
+    c.el.style.setProperty('--pointer-x', px + 'px');
+    c.el.classList.toggle('above', c.side === 'above');
+    if (c.side === 'below') {
+      c.posEl.style.transform = '';
+      c.posEl.style.top = info.l.t + info.l.h + 14 + sides.extra + 'px';
     } else {
-      fallbackCopy(text, done);
-    }
-
-    // Fallback: document.execCommand with robust textarea focus
-    function fallbackCopy(t, cb) {
-      try {
-        const ta = document.createElement('textarea');
-        ta.value = t;
-        ta.setAttribute('readonly', '');
-        ta.style.position = 'fixed';
-        ta.style.top = '0';
-        ta.style.left = '0';
-        ta.style.width = '2em';
-        ta.style.height = '2em';
-        ta.style.padding = '0';
-        ta.style.border = 'none';
-        ta.style.outline = 'none';
-        ta.style.boxShadow = 'none';
-        ta.style.background = 'transparent';
-        ta.style.opacity = '0';
-        ta.style.zIndex = '-9999';
-        document.body.appendChild(ta);
-        ta.focus();
-        ta.select();
-        ta.setSelectionRange(0, ta.value.length);
-        const success = document.execCommand('copy');
-        document.body.removeChild(ta);
-        if (success) {
-          cb();
-        }
-      } catch (err) {
-        console.warn('SelectX: Copy failed', err);
-      }
+      c.posEl.style.transform = 'translateY(-100%)';
+      c.posEl.style.top = info.f.t - 14 + 'px';
     }
   }
 
-  function escapeHtml(str) {
-    if (!str) return '';
-    return String(str)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#039;');
+  /* ---------- Card wiring: clicks, drag, resize ---------- */
+  function wireCard(c) {
+    const el = c.el;
+    el.addEventListener('click', onCardClick);
+    el.addEventListener('input', (e) => {
+      if (e.target.dataset && e.target.dataset.qs === 'scale') {
+        setScale(c, e.target.value / 100, false);
+        const h = c.qs.querySelector('h4');
+        if (h) h.textContent = 'Window size · ' + e.target.value + '%';
+      }
+    });
+    el.addEventListener('change', (e) => {
+      const q = e.target.dataset && e.target.dataset.qs;
+      if (q === 'scale') SX.setSettings({ scale: c.scale });
+      if (q === 'auto') SX.setSettings({ autoPronounce: e.target.checked });
+    });
+    el.querySelector('.topbar').addEventListener('pointerdown', startDrag);
   }
 
-  // Background message listener
-  chrome.runtime.onMessage.addListener((msg) => {
-    if (msg.type === "TRIGGER_CARD" && msg.selectedText) {
-      const selection = window.getSelection();
-      let coords = { x: window.innerWidth / 2 - 180, y: window.innerHeight / 3, scrollY: window.scrollY };
-      if (selection && selection.rangeCount > 0) {
-        const rect = selection.getRangeAt(0).getBoundingClientRect();
-        if (rect && rect.width > 0) {
-          coords = { x: rect.left, y: rect.bottom, rect: rect, scrollY: window.scrollY };
-        }
+  function onCardClick(e) {
+    const c = st.card;
+    if (!c) return;
+    const t = e.target;
+    if (!t.closest('.lmenu,.lang')) { const m = c.el.querySelector('.lmenu'); if (m) m.classList.remove('show'); }
+    if (!t.closest('.qs,[data-act=qs]')) c.qs.classList.remove('show');
+    const b = t.closest('[data-act],[data-tab],[data-pos],[data-syn],[data-lang],[data-frost],[data-preset],[data-root]');
+    if (!b) return;
+    const d = b.dataset;
+    if (d.tab) { if (d.tab !== c.mode) loadWord(c.word, { mode: d.tab }); return; }
+    if (d.pos !== undefined) { c.posIdx = +d.pos; morph(c, () => paintBody(c)); return; }
+    if (d.syn) { loadWord(d.syn, { push: true, mode: 'dict' }); return; }
+    if (d.root) { loadWord(d.root, { push: true, mode: 'dict' }); return; }
+    if (d.lang) { setLang(c, d.lang); return; }
+    if (d.frost) { cfg.frost = d.frost; applyFrost(c); SX.setSettings({ frost: d.frost }); renderQS(c); return; }
+    if (d.preset) { setScale(c, +d.preset, true); renderQS(c); return; }
+    switch (d.act) {
+      case 'close': closeCard(false); break;
+      case 'min': c.min = !c.min; c.el.classList.toggle('min', c.min); break;
+      case 'qs': renderQS(c); c.qs.classList.toggle('show'); break;
+      case 'langmenu': { const m = c.el.querySelector('.lmenu'); if (m) m.classList.toggle('show'); break; }
+      case 'speak-en': speak(c.word, langOf(c.word), b); break;
+      case 'speak-tr': {
+        const dd = c.data; if (!dd) break;
+        const m = dd.meanings[c.posIdx];
+        const pt = (c.mode === 'dict' && m && dd.tr.posTr && dd.tr.posTr[m.pos]) || { text: dd.tr.text };
+        const lang = dd.foreign ? 'en-US' : SX.langByCode(dd.tr.lang).tts;
+        speak(pt.text, lang, b);
+        break;
       }
-      lastSelectionCoords = coords;
-      triggerCardDisplay(msg.selectedText);
+      case 'star': toggleStar(); break;
+      case 'back': { const prev = c.history.pop(); if (prev) loadWord(prev, { push: false }); break; }
+      case 'reanchor': reanchor(c); break;
+      case 'studio': send({ type: 'openOptions' }); break;
     }
-
-    if (msg.type === "KEYBOARD_TRIGGER") {
-      const selection = window.getSelection();
-      if (selection && selection.toString().trim()) {
-        const text = selection.toString().trim();
-        const rect = selection.getRangeAt(0).getBoundingClientRect();
-        lastSelectionCoords = { x: rect.left, y: rect.bottom, rect: rect, scrollY: window.scrollY };
-        triggerCardDisplay(text);
-      }
-    }
-  });
-
-  // Liquid Glass Stylesheet
-  function getEmbeddedStyles() {
-    return `
-      :host {
-        all: initial;
-        font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', system-ui, sans-serif;
-        font-size: 14px;
-        line-height: 1.5;
-        color: #000000;
-        box-sizing: border-box;
-        -webkit-font-smoothing: antialiased;
-        -moz-osx-font-smoothing: grayscale;
-      }
-      *, *::before, *::after {
-        box-sizing: border-box;
-        margin: 0;
-        padding: 0;
-        font-family: inherit;
-        -webkit-font-smoothing: antialiased;
-      }
-
-      /* Liquid Glass Main Window Card with Dynamic Expanding Animation */
-      .sx-card {
-        position: fixed;
-        min-width: 310px;
-        max-width: 470px;
-        width: auto;
-        min-height: 140px;
-        max-height: 450px;
-        height: auto;
-        background: rgba(246, 247, 249, 0.88);
-        backdrop-filter: blur(40px) saturate(190%) contrast(1.05);
-        -webkit-backdrop-filter: blur(40px) saturate(190%);
-        border: 1px solid rgba(255, 255, 255, 0.9);
-        border-radius: 24px;
-        box-shadow: 
-          0 24px 60px rgba(0, 0, 0, 0.14),
-          0 2px 8px rgba(0, 0, 0, 0.04),
-          inset 0 1px 0 rgba(255, 255, 255, 1);
-        display: flex;
-        flex-direction: column;
-        z-index: 2147483647;
-        overflow: hidden;
-        color: #000000 !important;
-        transform-origin: top left;
-        animation: sx-card-expand-in 0.35s cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
-        transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.25s ease, height 0.25s cubic-bezier(0.16, 1, 0.3, 1), width 0.25s cubic-bezier(0.16, 1, 0.3, 1);
-      }
-
-      .sx-card.theme-dark {
-        background: rgba(36, 36, 40, 0.88);
-        border: 1px solid rgba(255, 255, 255, 0.18);
-        color: #ffffff !important;
-        box-shadow: 0 28px 70px rgba(0, 0, 0, 0.6);
-      }
-
-      /* Spring expanding bloom animation (originating from selection) */
-      @keyframes sx-card-expand-in {
-        0% {
-          opacity: 0;
-          transform: scale(0.68) translateY(-10px);
-          filter: blur(12px);
-        }
-        70% {
-          opacity: 0.98;
-          transform: scale(1.02) translateY(1px);
-          filter: blur(0px);
-        }
-        100% {
-          opacity: 1;
-          transform: scale(1) translateY(0);
-          filter: blur(0px);
-        }
-      }
-
-      .sx-card.is-dismissing {
-        opacity: 0;
-        transform: scale(0.85) translateY(-6px);
-        filter: blur(6px);
-        transition: opacity 0.2s cubic-bezier(0.16, 1, 0.3, 1), transform 0.2s cubic-bezier(0.16, 1, 0.3, 1), filter 0.2s ease;
-      }
-
-      .sx-card.is-dragging {
-        user-select: none;
-        cursor: grabbing !important;
-        transform: scale(1.02);
-        opacity: 0.98;
-        box-shadow: 0 32px 80px rgba(0, 0, 0, 0.25);
-      }
-
-      .sx-card.is-resizing {
-        user-select: none;
-        transition: none !important;
-      }
-
-      /* Floating Button - Circular Frosted Bubble with Clear Minimal Outshade */
-      .sx-floating-btn {
-        position: fixed;
-        width: 36px;
-        height: 36px;
-        border-radius: 50%;
-        background: rgba(255, 255, 255, 0.94);
-        backdrop-filter: blur(30px) saturate(190%);
-        -webkit-backdrop-filter: blur(30px) saturate(190%);
-        color: #000000;
-        border: 1px solid rgba(0, 0, 0, 0.08);
-        box-shadow: 
-          0 4px 12px rgba(0, 0, 0, 0.12),
-          0 10px 28px rgba(0, 0, 0, 0.1),
-          0 1px 3px rgba(0, 0, 0, 0.08),
-          inset 0 1px 1px rgba(255, 255, 255, 0.9);
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        cursor: pointer;
-        z-index: 2147483647;
-        user-select: none;
-        transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.2s ease;
-        animation: sx-spring-btn 0.35s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-      }
-      .sx-floating-btn.theme-dark {
-        background: rgba(44, 44, 50, 0.94);
-        color: #ffffff;
-        border: 1px solid rgba(255, 255, 255, 0.22);
-        box-shadow: 
-          0 4px 14px rgba(0, 0, 0, 0.4),
-          0 12px 30px rgba(0, 0, 0, 0.35),
-          0 0 0 1px rgba(255, 255, 255, 0.1);
-      }
-      .sx-floating-btn:hover {
-        transform: scale(1.09);
-        box-shadow: 
-          0 6px 18px rgba(0, 0, 0, 0.16),
-          0 14px 34px rgba(0, 0, 0, 0.12),
-          inset 0 1px 1px rgba(255, 255, 255, 1);
-      }
-      .sx-floating-btn.theme-dark:hover {
-        box-shadow: 
-          0 8px 22px rgba(0, 0, 0, 0.55),
-          0 16px 38px rgba(0, 0, 0, 0.4),
-          0 0 0 1px rgba(255, 255, 255, 0.18);
-      }
-      .sx-floating-btn.is-pressed {
-        transform: scale(0.92);
-      }
-      .sx-sf-icon {
-        width: 17px;
-        height: 17px;
-        display: block;
-      }
-
-      @keyframes sx-spring-btn {
-        from {
-          opacity: 0;
-          transform: scale(0.7) translateY(4px);
-        }
-        to {
-          opacity: 1;
-          transform: scale(1) translateY(0);
-        }
-      }
-
-      /* Header with Pill Segmented Switcher */
-      .sx-header {
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        padding: 16px 18px 8px 18px;
-        cursor: grab;
-        user-select: none;
-        flex-shrink: 0;
-      }
-      .sx-tabs {
-        display: flex;
-        width: 100%;
-        background: rgba(0, 0, 0, 0.05);
-        border-radius: 16px;
-        padding: 3px;
-        gap: 4px;
-      }
-      .sx-card.theme-dark .sx-tabs {
-        background: rgba(255, 255, 255, 0.08);
-      }
-      .sx-tab-btn {
-        flex: 1;
-        padding: 7px 0;
-        text-align: center;
-        border-radius: 13px;
-        border: none;
-        background: transparent;
-        font-size: 14px;
-        font-weight: 500;
-        color: #555555;
-        cursor: pointer;
-        transition: all 0.22s cubic-bezier(0.16, 1, 0.3, 1);
-        user-select: none;
-      }
-      .sx-card.theme-dark .sx-tab-btn {
-        color: #aaaaaa;
-      }
-      .sx-tab-btn:hover {
-        color: #000000;
-      }
-      .sx-card.theme-dark .sx-tab-btn:hover {
-        color: #ffffff;
-      }
-      .sx-tab-btn.active {
-        background: #007AFF !important;
-        color: #ffffff !important;
-        font-weight: 600;
-        box-shadow: 0 4px 12px rgba(0, 122, 255, 0.38);
-      }
-
-      /* Body */
-      .sx-body {
-        padding: 14px 22px 14px 22px;
-        overflow-y: auto;
-        overflow-x: hidden;
-        flex: 1 1 auto;
-        min-height: 0;
-        display: flex;
-        flex-direction: column;
-      }
-      .sx-body::-webkit-scrollbar { width: 4px; }
-      .sx-body::-webkit-scrollbar-thumb {
-        background: rgba(0, 0, 0, 0.12);
-        border-radius: 4px;
-      }
-
-      /* Sections & Separator */
-      .sx-section-block {
-        padding: 4px 0;
-      }
-      .sx-hairline-sep {
-        height: 1px;
-        background: rgba(0, 0, 0, 0.07);
-        margin: 14px 0;
-      }
-      .sx-card.theme-dark .sx-hairline-sep {
-        background: rgba(255, 255, 255, 0.1);
-      }
-      .sx-scroll-sep {
-        margin: 18px 0 14px 0;
-        opacity: 0.75;
-      }
-      .sx-original-scroll-block {
-        padding-top: 2px;
-        padding-bottom: 8px;
-      }
-      .sx-section-header {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        margin-bottom: 6px;
-      }
-      .sx-section-label {
-        font-size: 11px;
-        font-weight: 700;
-        text-transform: uppercase;
-        letter-spacing: 0.8px;
-        color: #000000;
-      }
-      .sx-card.theme-dark .sx-section-label {
-        color: #ffffff;
-      }
-      .sx-blue-label {
-        color: #007AFF !important;
-        font-weight: 700;
-      }
-      .sx-subdued-label {
-        color: #777777 !important;
-      }
-      .sx-card.theme-dark .sx-subdued-label {
-        color: #999999 !important;
-      }
-
-      /* Primary Bold Translation Typography (Top) */
-      .sx-translation-text {
-        font-size: calc(26px * var(--sx-font-scale, 1));
-        font-weight: 700;
-        color: #000000 !important;
-        line-height: 1.5;
-        padding-bottom: 2px;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Devanagari", "Mukta", sans-serif;
-        word-break: normal;
-        overflow-wrap: break-word;
-        white-space: normal;
-      }
-      .sx-card.theme-dark .sx-translation-text {
-        color: #ffffff !important;
-      }
-
-      /* Original Text Typography (Subdued & Smaller Below) */
-      .sx-original-subdued-text {
-        font-size: calc(15px * var(--sx-font-scale, 1));
-        font-weight: 500;
-        color: #444444 !important;
-        line-height: 1.45;
-        word-break: normal;
-        overflow-wrap: break-word;
-      }
-      .sx-card.theme-dark .sx-original-subdued-text {
-        color: #cccccc !important;
-      }
-
-      /* Original Headline for Definition view */
-      .sx-original-headline {
-        font-size: calc(26px * var(--sx-font-scale, 1));
-        font-weight: 700;
-        color: #000000 !important;
-        line-height: 1.25;
-        letter-spacing: -0.4px;
-        word-break: break-word;
-      }
-      .sx-card.theme-dark .sx-original-headline {
-        color: #ffffff !important;
-      }
-
-      .sx-definition-preview {
-        font-size: calc(13.5px * var(--sx-font-scale, 1));
-        line-height: 1.45;
-        color: #444444;
-      }
-
-      /* Streaming Animation Styles */
-      .sx-stream-instant {
-        animation: sx-fade-in 0.18s ease-out forwards;
-      }
-      .sx-stream-word {
-        display: inline;
-        opacity: 0;
-        animation: sx-stream-in 0.16s ease-out forwards;
-      }
-      .sx-stream-word.sx-word-revealed {
-        opacity: 1;
-      }
-      @keyframes sx-stream-in {
-        from { opacity: 0; }
-        to { opacity: 1; }
-      }
-      @keyframes sx-fade-in {
-        from { opacity: 0; transform: scale(0.98); }
-        to { opacity: 1; transform: scale(1); }
-      }
-
-      /* Speaker Icon */
-      .sx-speaker-icon-btn {
-        background: transparent;
-        border: none;
-        width: 24px;
-        height: 24px;
-        color: #000000;
-        opacity: 0.75;
-        cursor: pointer;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        transition: opacity 0.2s ease, transform 0.2s ease;
-      }
-      .sx-card.theme-dark .sx-speaker-icon-btn {
-        color: #ffffff;
-      }
-      .sx-speaker-icon-btn:hover {
-        opacity: 1;
-        transform: scale(1.1);
-      }
-      .sx-speaker-icon-btn.is-playing {
-        color: #007AFF !important;
-        animation: sx-pulse 0.6s infinite alternate ease-in-out;
-      }
-      @keyframes sx-pulse {
-        from { transform: scale(1); }
-        to { transform: scale(1.15); }
-      }
-      .sx-speaker-svg {
-        width: 18px;
-        height: 18px;
-      }
-
-      /* Meaning Drawer in Definition Mode */
-      .sx-meaning-drawer {
-        margin-top: 14px;
-        padding-top: 12px;
-        border-top: 1px dashed rgba(0, 0, 0, 0.09);
-      }
-      .sx-card.theme-dark .sx-meaning-drawer {
-        border-top: 1px dashed rgba(255, 255, 255, 0.12);
-      }
-      .sx-pos-tag {
-        display: inline-block;
-        font-size: 11px;
-        font-weight: 700;
-        text-transform: uppercase;
-        color: #007AFF;
-        margin-bottom: 4px;
-      }
-      .sx-definition-preview {
-        font-size: 13px;
-        line-height: 1.45;
-        color: #444444;
-      }
-      .sx-card.theme-dark .sx-definition-preview {
-        color: #cccccc;
-      }
-
-      /* Pill Footer Actions */
-      .sx-footer {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        padding: 0 22px 18px 22px;
-        flex-shrink: 0;
-        margin-top: auto;
-      }
-      .sx-btn {
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        gap: 6px;
-        padding: 7px 16px;
-        border-radius: 12px;
-        border: 1px solid rgba(0, 0, 0, 0.12);
-        background: rgba(255, 255, 255, 0.85);
-        color: #000000 !important;
-        font-size: 13px;
-        font-weight: 500;
-        cursor: pointer;
-        transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
-        box-shadow: 
-          0 2px 5px rgba(0, 0, 0, 0.08),
-          0 1px 2px rgba(0, 0, 0, 0.04);
-      }
-      .sx-card.theme-dark .sx-btn {
-        background: rgba(255, 255, 255, 0.12);
-        border: 1px solid rgba(255, 255, 255, 0.2);
-        color: #ffffff !important;
-        box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
-      }
-      .sx-btn:hover {
-        background: rgba(255, 255, 255, 0.98);
-        transform: translateY(-1px);
-        box-shadow: 
-          0 4px 12px rgba(0, 0, 0, 0.12),
-          0 2px 4px rgba(0, 0, 0, 0.06);
-      }
-      .sx-card.theme-dark .sx-btn:hover {
-        background: rgba(255, 255, 255, 0.22);
-        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
-      }
-      .sx-btn.is-copied {
-        background: #34c759 !important;
-        color: #ffffff !important;
-        border-color: #34c759 !important;
-      }
-      .sx-btn-icon {
-        width: 14px;
-        height: 14px;
-        display: inline-block;
-      }
-
-      /* Resize handles */
-      .sx-resize-handle {
-        position: absolute;
-        z-index: 10;
-      }
-      .sx-resize-r {
-        top: 0;
-        right: 0;
-        width: 8px;
-        height: 100%;
-        cursor: ew-resize;
-      }
-      .sx-resize-b {
-        bottom: 0;
-        left: 0;
-        height: 8px;
-        width: 100%;
-        cursor: ns-resize;
-      }
-      .sx-resize-br {
-        bottom: 0;
-        right: 0;
-        width: 16px;
-        height: 16px;
-        cursor: nwse-resize;
-        display: flex;
-        align-items: flex-end;
-        justify-content: flex-end;
-        padding: 4px;
-        color: #888888;
-        opacity: 0.5;
-      }
-      .sx-resize-grip {
-        width: 8px;
-        height: 8px;
-        display: block;
-      }
-
-      /* Skeleton */
-      .sx-skeleton {
-        animation: sx-shimmer 1.5s infinite;
-        background: linear-gradient(90deg, rgba(0, 0, 0, 0.05) 25%, rgba(0, 0, 0, 0.09) 50%, rgba(0, 0, 0, 0.05) 75%);
-        background-size: 200% 100%;
-        border-radius: 8px;
-      }
-      .sx-card.theme-dark .sx-skeleton {
-        background: linear-gradient(90deg, rgba(255, 255, 255, 0.06) 25%, rgba(255, 255, 255, 0.12) 50%, rgba(255, 255, 255, 0.06) 75%);
-        background-size: 200% 100%;
-      }
-      .sx-skel-title { height: 26px; width: 60%; margin-bottom: 14px; }
-      .sx-skel-line { height: 14px; width: 90%; margin-bottom: 10px; }
-      .sx-skel-short { height: 14px; width: 65%; margin-bottom: 14px; }
-      @keyframes sx-shimmer {
-        0% { background-position: 200% 0; }
-        100% { background-position: -200% 0; }
-      }
-
-      .sx-fallback-msg {
-        padding: 8px 12px;
-        margin-bottom: 10px;
-        border-radius: 8px;
-        background: rgba(255, 149, 0, 0.12);
-        color: #ff9500;
-        font-size: 12px;
-      }
-      .sx-retry-btn {
-        margin-top: 10px;
-      }
-
-      /* Liquid Glass Toast */
-      .sx-toast {
-        position: fixed;
-        bottom: 28px;
-        left: 50%;
-        transform: translateX(-50%);
-        padding: 8px 18px;
-        border-radius: 20px;
-        background: rgba(30, 30, 34, 0.92);
-        color: #ffffff;
-        font-size: 12.5px;
-        font-weight: 500;
-        backdrop-filter: blur(25px);
-        -webkit-backdrop-filter: blur(25px);
-        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
-        border: 1px solid rgba(255, 255, 255, 0.15);
-        z-index: 2147483647;
-        pointer-events: none;
-        animation: sx-toast-in 0.25s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-      }
-      .sx-toast.theme-light {
-        background: rgba(246, 247, 250, 0.94);
-        color: #000000;
-        border: 1px solid rgba(0, 0, 0, 0.08);
-      }
-      .sx-toast.is-dismissing {
-        opacity: 0;
-        transform: translate(-50%, 6px);
-        transition: opacity 0.2s ease, transform 0.2s ease;
-      }
-      @keyframes sx-toast-in {
-        from { opacity: 0; transform: translate(-50%, 10px); }
-        to { opacity: 1; transform: translate(-50%, 0); }
-      }
-    `;
   }
+
+  function setScale(c, v, persist) {
+    c.scale = clamp(v, 0.62, 1.35);
+    c.el.style.setProperty('--sx-scale', String(c.scale));
+    if (!c.detached) placeCard();
+    if (persist) SX.setSettings({ scale: c.scale });
+  }
+
+  function setLang(c, code) {
+    cfg.targetLang = code;
+    SX.setSettings({ targetLang: code });
+    loadWord(c.word, { mode: c.mode });
+  }
+
+  function renderQS(c) {
+    const pct = Math.round(c.scale * 100);
+    c.qs.innerHTML =
+      `<div class="row"><h4>Window size · ${pct}%</h4><input type="range" min="80" max="122" step="1" value="${pct}" data-qs="scale">` +
+      `<div class="seg">${[['Compact', 0.85], ['Balanced', 1], ['Large', 1.15]].map(([n, v]) =>
+        `<button data-preset="${v}" class="${Math.abs(c.scale - v) < 0.01 ? 'on' : ''}" type="button">${n}</button>`).join('')}</div></div>` +
+      `<div class="row"><h4>Glass frost</h4><div class="seg">${['crystal', 'silk', 'solid'].map((f) =>
+        `<button data-frost="${f}" class="${cfg.frost === f ? 'on' : ''}" type="button">${cap(f)}</button>`).join('')}</div></div>` +
+      `<div class="row"><label><input type="checkbox" data-qs="auto" ${cfg.autoPronounce ? 'checked' : ''}> Auto-pronounce on open</label></div>` +
+      `<button class="studio" data-act="studio" type="button">Open full SelectX Studio ↗</button>`;
+  }
+
+  /* drag = detach into a floating HUD */
+  function startDrag(e) {
+    const c = st.card;
+    if (!c || e.button !== 0 || e.target.closest('button')) return;
+    const bar = e.currentTarget;
+    const r = c.el.getBoundingClientRect();
+    const x0 = e.clientX, y0 = e.clientY;
+    const offX = e.clientX - r.left, offY = e.clientY - r.top;
+    let started = false;
+    try { bar.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+    const move = (ev) => {
+      if (!started) {
+        if (Math.hypot(ev.clientX - x0, ev.clientY - y0) < 4) return;
+        started = true;
+        detach(c);
+      }
+      const w = c.el.offsetWidth;
+      c.posEl.style.left = clamp(ev.clientX - offX, 0, Math.max(0, innerWidth - w)) + 'px';
+      c.posEl.style.top = clamp(ev.clientY - offY, 0, Math.max(0, innerHeight - 48)) + 'px';
+    };
+    const up = (ev) => {
+      bar.removeEventListener('pointermove', move);
+      bar.removeEventListener('pointerup', up);
+      try { bar.releasePointerCapture(ev.pointerId); } catch (err) { /* ignore */ }
+    };
+    bar.addEventListener('pointermove', move);
+    bar.addEventListener('pointerup', up);
+  }
+
+  function detach(c) {
+    if (c.detached) return;
+    const r = c.el.getBoundingClientRect();
+    c.detached = true;
+    c.posEl.classList.add('fixed');
+    c.posEl.style.transform = '';
+    c.posEl.style.left = r.left + 'px';
+    c.posEl.style.top = r.top + 'px';
+    c.el.classList.add('detached');
+    morph(c, () => paintBody(c)); // shows the re-anchor chip
+  }
+
+  function reanchor(c) {
+    const r = c.el.getBoundingClientRect();
+    c.detached = false;
+    c.posEl.style.left = r.left + scrollX + 'px';
+    c.posEl.style.top = r.top + scrollY + 'px';
+    c.posEl.style.transform = '';
+    c.posEl.classList.remove('fixed');
+    c.el.classList.remove('detached');
+    void c.posEl.offsetWidth;
+    c.posEl.classList.add('glide');
+    placeCard();
+    setTimeout(() => c.posEl.classList.remove('glide'), 650);
+    morph(c, () => paintBody(c));
+  }
+
+  /* ============================================================ DATA + RENDER */
+  function syncTabs(c) {
+    c.el.querySelectorAll('.tab').forEach((b) => b.classList.toggle('on', b.dataset.tab === c.mode));
+    if (st.tb) st.tb.setActive(c.mode === 'dict' ? 'define' : 'translate');
+  }
+
+  async function loadWord(text, opts) {
+    const { push = false, mode = null } = opts || {};
+    const c = st.card;
+    if (!c) return;
+    if (push && c.word && c.word !== text) c.history.push(c.word);
+    if (mode) c.mode = mode;
+    c.word = text;
+    c.posIdx = 0;
+    const rid = ++c.req;
+    syncTabs(c);
+
+    if (c.wc.firstChild) c.wc.classList.add('fade');
+    else c.wc.innerHTML = skeleton();
+
+    const script = cfg.autoDetect ? SX.detectScript(text) : null;
+    const foreign = c.mode === 'dict' && !!script && wordCount(text) <= 3;
+    const res = await send(
+      c.mode === 'dict'
+        ? { type: 'lookup', text, tl: cfg.targetLang, foreign }
+        : { type: 'translate', text, tl: cfg.targetLang }
+    );
+    if (st.card !== c || rid !== c.req) return;
+
+    c.data = res && res.ok ? res : null;
+    c.err = res && res.error;
+    c.saved = false;
+    if (c.data) {
+      const lang = c.data.tr.lang || cfg.targetLang;
+      SX.pushRecent({ word: text, tr: c.data.tr.text, lang }).catch(() => {});
+      c.saved = await SX.vaultHas(SX.vaultId(text, lang)).catch(() => false);
+      if (st.card !== c || rid !== c.req) return;
+    }
+    morph(c, () => paintBody(c));
+    if (c.mode === 'dict' && cfg.autoPronounce && c.data) speak(text, langOf(text), null);
+  }
+
+  function paintBody(c) {
+    c.wc.classList.remove('fade');
+    c.wc.innerHTML = bodyHTML(c);
+  }
+
+  const skeleton = () => '<div class="skel"></div><div class="skel"></div><div class="skel"></div><div class="skel"></div>';
+
+  function bodyHTML(c) {
+    if (!c.data) {
+      return `${crumb(c)}<div class="err">Couldn’t load this lookup. ${esc(c.err || 'Check your connection and try again.')}</div>`;
+    }
+    return c.mode === 'dict' ? dictHTML(c) : translateHTML(c);
+  }
+
+  function crumb(c) {
+    const bits = [];
+    if (c.history.length) bits.push(`<button class="chip" data-act="back" type="button">← ${esc(short(c.history[c.history.length - 1], 20))}</button>`);
+    if (c.detached) bits.push(`<button class="chip pin" data-act="reanchor" type="button">⚓ Pinned HUD · Click to re-anchor</button>`);
+    return bits.length ? `<div class="crumb">${bits.join('')}</div>` : '';
+  }
+
+  function langPill(code, interactive) {
+    const L = SX.langByCode(code);
+    const menu = interactive
+      ? `<div class="lmenu">${SX.TARGET_LANGS.map((l) =>
+          `<button class="lopt${l.code === code ? ' on' : ''}" data-lang="${l.code}" type="button"><span>${l.flag}</span>${l.name}</button>`).join('')}</div>`
+      : '';
+    const attr = interactive ? ' data-act="langmenu"' : '';
+    return `<div class="lw"><button class="lang${interactive ? '' : ' static'}"${attr} type="button"><span class="fl">${L.flag}</span><span>${L.name}</span>${interactive ? SX.UI.chevron : ''}</button>${menu}</div>`;
+  }
+
+  const spk = (act, cls) => `<button class="orb2 ${cls}" data-act="${act}" type="button" title="Listen">${SX.UI.speaker(cls === 'o-main' ? '#4f2cff' : '#0a66ff', cls === 'o-main' ? '#3118d8' : '#0051de')}</button>`;
+
+  function highlight(sentEsc, word) {
+    const w = String(word || '').trim();
+    if (!w) return sentEsc;
+    const re = new RegExp('(' + esc(w).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\w*)', 'i');
+    return sentEsc.replace(re, '<strong>$1</strong>');
+  }
+
+  function dictHTML(c) {
+    const d = c.data;
+    const m = d.meanings[c.posIdx] || null;
+    const dev = !!SX.detectScript(c.word);
+    const pt = (m && d.tr.posTr && d.tr.posTr[m.pos]) || { text: d.tr.text, roman: d.tr.roman };
+    const trLang = SX.langByCode(d.tr.lang || cfg.targetLang);
+    const nativeText = d.foreign ? d.tr.text : pt.text;
+    const roman = !d.foreign && cfg.showRoman && pt.roman ? pt.roman : '';
+
+    const posPills = d.meanings.length > 1
+      ? d.meanings.map((x, i) => `<button class="pos${i === c.posIdx ? ' on' : ''}" data-pos="${i}" type="button">${esc(x.pos)}</button>`).join('')
+      : d.meanings.map((x) => `<span class="pos">${esc(x.pos)}</span>`).join('');
+    const srcRoman = d.foreign && cfg.showRoman && d.tr.srcRoman ? `<span class="roman">${esc(d.tr.srcRoman)}</span>` : '';
+    const rootNote = d.root
+      ? `<span class="rootnote">form of <b data-root="${esc(d.root.to)}">${esc(d.root.to)}</b></span>` : '';
+    const rightPill = d.foreign
+      ? `<div class="lw"><span class="lang static"><span>Detected · ${esc(SX.langByCode(d.srcLang || SX.detectScript(c.word) || 'hi').name)}</span></span></div>`
+      : langPill(d.tr.lang || cfg.targetLang, true);
+
+    const exampleWord = d.foreign ? d.tr.text.split(/\s+/)[0] : d.root ? d.root.to : c.word;
+    const meaningHTML = m
+      ? m.defs.map((x) => `<p>${esc(x)}</p>`).join('')
+      : '<p>No dictionary entry found. The translation above still applies.</p>';
+    const example = m && m.example
+      ? `<div class="sec"><div class="sh">${SX.UI.quote}<span class="st">Example</span></div>
+         <div class="exbox"><div class="exen">${highlight(esc(m.example), exampleWord)}</div>${m.exTr ? `<div class="exnt">${esc(m.exTr)}</div>` : ''}</div></div>`
+      : '';
+    const syn = m && m.synonyms.length
+      ? `<div class="sec"><div class="sh">${SX.UI.link}<span class="st">Similar words</span></div>
+         <div class="syn">${m.synonyms.map((s) => `<button class="pill2" data-syn="${esc(s)}" type="button">${esc(s)}</button>`).join('')}</div></div>`
+      : '';
+
+    return `${crumb(c)}
+      <div class="hrow"><div class="hl"><h1 class="hw${dev ? ' dev' : ''}">${esc(c.word)}</h1>
+        ${spk('speak-en', 'o-main')}
+        <button class="orb2 o-star${c.saved ? ' on' : ''}" data-act="star" type="button" title="Save to Vault">${SX.UI.star}</button></div>
+        ${rightPill}</div>
+      <div class="phon">${srcRoman}${d.phonetic ? `<span class="ph">${esc(d.phonetic)}</span>` : ''}${posPills}${rootNote}</div>
+      <div class="sub1"><div class="s1l"><div class="badge">1</div><div>
+          <div class="lbl1">${trLang.name} Translation</div>
+          <div class="native">${esc(nativeText)}</div>
+          ${roman ? `<span class="roman">${esc(roman)}</span>` : ''}
+          ${!d.foreign && m && m.gloss ? `<div class="gloss">${esc(m.gloss)}</div>` : ''}
+        </div></div>${spk('speak-tr', 'o-sm')}</div>
+      <div class="sec"><div class="sh">${SX.UI.book()}<span class="st">Meaning</span></div><div class="mean">${meaningHTML}</div></div>
+      ${example}${syn}`;
+  }
+
+  function translateHTML(c) {
+    const d = c.data;
+    const tr = d.tr;
+    const L = SX.langByCode(tr.lang || cfg.targetLang);
+    const det = d.srcLang || tr.src || '';
+    const detName = det ? SX.langByCode(det.split('-')[0] === 'zh' ? 'zh-CN' : det).name : '';
+    const long = tr.text.length > 22;
+    const rom = cfg.showRoman && tr.roman ? `<span class="roman">${esc(tr.roman)}</span>` : '';
+    return `${crumb(c)}
+      <div class="hrow"><div class="hl"><div class="srcq">${esc(c.word)}</div>${spk('speak-en', 'o-main')}</div>
+        ${langPill(tr.lang || cfg.targetLang, tr.lang !== 'en')}</div>
+      <div class="phon">${detName ? `<span class="rootnote">Detected: ${esc(detName)}</span>` : ''}</div>
+      <div class="sub1"><div class="s1l"><div class="badge">1</div><div>
+          <div class="lbl1">${L.name} Translation</div>
+          <div class="native${long ? ' long' : ''}">${esc(tr.text)}</div>${rom}
+        </div></div>${spk('speak-tr', 'o-sm')}</div>`;
+  }
+
+  init();
 })();

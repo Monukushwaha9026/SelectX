@@ -1,155 +1,58 @@
-// SelectX - Liquid Glass Settings & Preferences
+(async function () {
+  const $ = (id) => document.getElementById(id);
+  document.getElementById('logo').innerHTML = SX.DEFS + SX.STAR;
+  let cfg = await SX.getSettings();
+  const save = async (patch) => { cfg = await SX.setSettings(patch); };
 
-document.addEventListener('DOMContentLoaded', () => {
-  const preferredLangSelect = document.getElementById('preferredLang');
-  const triggerModeControl = document.getElementById('triggerModeControl');
-  const themeSelect = document.getElementById('themeSelect');
-  const textSizeSlider = document.getElementById('textSizeSlider');
-  const scaleValueLabel = document.getElementById('scaleValueLabel');
-  const autoExpandToggle = document.getElementById('autoExpandToggle');
-  const clearHistoryBtn = document.getElementById('clearHistoryBtn');
-  const historyList = document.getElementById('historyList');
-  const saveStatus = document.getElementById('saveStatus');
+  $('power').checked = cfg.enabled;
+  $('power').onchange = (e) => save({ enabled: e.target.checked });
 
-  let currentShowMode = 'both';
+  // pause on this domain
+  let hostname = '';
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    hostname = new URL(tab.url).hostname;
+  } catch (e) {}
+  if (hostname) $('host').textContent = hostname; else $('pause').disabled = true;
+  $('pause').checked = cfg.pausedDomains.includes(hostname);
+  $('pause').onchange = (e) => {
+    const set = new Set(cfg.pausedDomains);
+    e.target.checked ? set.add(hostname) : set.delete(hostname);
+    save({ pausedDomains: [...set] });
+  };
 
-  function showStatusSaved(msg = "Settings saved!") {
-    saveStatus.textContent = msg;
-    saveStatus.style.color = "#007AFF";
-    setTimeout(() => {
-      saveStatus.textContent = "Settings saved automatically";
-      saveStatus.style.color = "";
-    }, 1600);
+  function seg(id, key) {
+    const box = $(id);
+    const paint = () => box.querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.v === cfg[key]));
+    box.onclick = async (e) => { const b = e.target.closest('button'); if (!b) return; await save({ [key]: b.dataset.v }); paint(); };
+    paint();
   }
+  seg('trigger', 'trigger');
+  seg('style', 'toolbarStyle');
 
-  function applyThemeClass(theme) {
-    document.body.classList.remove('theme-light', 'theme-dark');
-    if (theme === 'light') {
-      document.body.classList.add('theme-light');
-    } else if (theme === 'dark') {
-      document.body.classList.add('theme-dark');
-    }
-  }
+  $('lang').innerHTML = SX.TARGET_LANGS.map((l) => `<option value="${l.code}">${l.flag} ${l.name}</option>`).join('');
+  $('lang').value = cfg.targetLang;
+  $('lang').onchange = (e) => save({ targetLang: e.target.value });
+  $('speed').value = String(cfg.ttsSpeed);
+  $('speed').onchange = (e) => save({ ttsSpeed: +e.target.value });
 
-  function updateTriggerSegments(value) {
-    currentShowMode = value;
-    triggerModeControl.querySelectorAll('.segment-btn').forEach(btn => {
-      if (btn.getAttribute('data-value') === value) {
-        btn.classList.add('active');
-      } else {
-        btn.classList.remove('active');
-      }
-    });
-  }
-
-  // Load saved settings
-  chrome.storage.sync.get(['preferredLang', 'showMode', 'theme', 'autoExpand', 'fontScale'], (res) => {
-    if (res.preferredLang) {
-      preferredLangSelect.value = res.preferredLang;
-    }
-    if (res.showMode) {
-      updateTriggerSegments(res.showMode);
-    }
-    if (res.theme) {
-      themeSelect.value = res.theme;
-      applyThemeClass(res.theme);
-    }
-    if (typeof res.autoExpand !== 'undefined') {
-      autoExpandToggle.checked = !!res.autoExpand;
-    }
-    if (res.fontScale) {
-      textSizeSlider.value = res.fontScale;
-      scaleValueLabel.textContent = `${res.fontScale}%`;
-    }
+  const today = new Date().setHours(0, 0, 0, 0);
+  const recent = (await SX.getRecent()).filter((r) => r.ts >= today).slice(0, 3);
+  const ul = $('recent');
+  if (!recent.length) ul.innerHTML = '<li class="empty">No lookups yet today.</li>';
+  recent.forEach((r) => {
+    const li = document.createElement('li');
+    li.innerHTML = `<span class="w"></span><span class="t"></span><button title="Listen">🔊</button>`;
+    li.querySelector('.w').textContent = r.word;
+    li.querySelector('.t').textContent = r.tr || '';
+    li.querySelector('button').onclick = () => {
+      const u = new SpeechSynthesisUtterance(r.word);
+      u.lang = SX.detectScript(r.word) ? SX.langByCode(SX.detectScript(r.word)).tts : 'en-US';
+      u.rate = cfg.ttsSpeed;
+      speechSynthesis.cancel(); speechSynthesis.speak(u);
+    };
+    ul.appendChild(li);
   });
 
-  // Load history from chrome.storage.local
-  function loadHistory() {
-    chrome.storage.local.get(['history'], (res) => {
-      const history = res.history || [];
-      if (history.length === 0) {
-        historyList.innerHTML = `<div class="history-empty">No recent lookups yet</div>`;
-        return;
-      }
-
-      historyList.innerHTML = history.map(item => `
-        <div class="history-item">
-          <div class="history-item-top">
-            <span class="history-query" title="${escapeHtml(item.text)}">${escapeHtml(item.text)}</span>
-            <span class="history-tag">${escapeHtml(item.mode || 'lookup')}</span>
-          </div>
-          <div class="history-summary">${escapeHtml(item.summary || '')}</div>
-        </div>
-      `).join('');
-    });
-  }
-
-  loadHistory();
-
-  // Save changes - Preferred Language
-  preferredLangSelect.addEventListener('change', () => {
-    chrome.storage.sync.set({ preferredLang: preferredLangSelect.value }, () => {
-      showStatusSaved();
-    });
-  });
-
-  // Save changes - Segmented Trigger Mode
-  triggerModeControl.querySelectorAll('.segment-btn').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const val = btn.getAttribute('data-value');
-      if (val) {
-        updateTriggerSegments(val);
-        chrome.storage.sync.set({ showMode: val }, () => {
-          showStatusSaved();
-        });
-      }
-    });
-  });
-
-  // Save changes - Theme
-  themeSelect.addEventListener('change', () => {
-    const theme = themeSelect.value;
-    applyThemeClass(theme);
-    chrome.storage.sync.set({ theme }, () => {
-      showStatusSaved();
-    });
-  });
-
-  // Save changes - Text Size Slider
-  textSizeSlider.addEventListener('input', () => {
-    const scale = parseInt(textSizeSlider.value, 10) || 100;
-    scaleValueLabel.textContent = `${scale}%`;
-  });
-
-  textSizeSlider.addEventListener('change', () => {
-    const scale = parseInt(textSizeSlider.value, 10) || 100;
-    chrome.storage.sync.set({ fontScale: scale }, () => {
-      showStatusSaved(`Text size set to ${scale}%`);
-    });
-  });
-
-  // Save changes - Auto-Expand Toggle
-  autoExpandToggle.addEventListener('change', () => {
-    chrome.storage.sync.set({ autoExpand: autoExpandToggle.checked }, () => {
-      showStatusSaved();
-    });
-  });
-
-  // Clear history
-  clearHistoryBtn.addEventListener('click', () => {
-    chrome.storage.local.set({ history: [] }, () => {
-      loadHistory();
-      showStatusSaved("History cleared");
-    });
-  });
-
-  function escapeHtml(str) {
-    if (!str) return '';
-    return String(str)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#039;');
-  }
-});
+  $('vault').onclick = () => { chrome.runtime.openOptionsPage(); window.close(); };
+})();

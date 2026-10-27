@@ -1,23 +1,23 @@
 {
   "manifest_version": 3,
-  "name": "SelectX - Instant Define & Translate",
+  "name": "SelectX",
   "version": "1.0.0",
-  "description": "Instant dictionary definitions and translations on text selection with clean glassmorphic UI.",
-  "permissions": [
-    "storage",
-    "activeTab",
-    "contextMenus"
-  ],
+  "description": "Select any text for a 3D glass toolbar: Define, Translate, Search, Copy, Listen, Share, Save.",
+  "permissions": ["storage", "activeTab", "contextMenus"],
   "host_permissions": [
-    "<all_urls>",
     "https://api.dictionaryapi.dev/*",
-    "https://api.mymemory.translated.net/*",
     "https://translate.googleapis.com/*"
   ],
-  "background": {
-    "service_worker": "background.js"
-  },
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["shared.js", "icons.js", "styles.js", "content.js"],
+      "run_at": "document_idle"
+    }
+  ],
   "action": {
+    "default_title": "SelectX",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/icon16.png",
@@ -25,21 +25,7 @@
       "128": "icons/icon128.png"
     }
   },
-  "content_scripts": [
-    {
-      "matches": ["<all_urls>"],
-      "js": ["content.js"],
-      "run_at": "document_end"
-    }
-  ],
-  "commands": {
-    "trigger_selectx": {
-      "suggested_key": {
-        "default": "Alt+Shift+T"
-      },
-      "description": "Trigger SelectX on selected text"
-    }
-  },
+  "options_ui": { "page": "options.html", "open_in_tab": true },
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",

@@ -1,220 +1,209 @@
-// SelectX - Background Service Worker (High-Speed Edge Dictionary & Translation Engine)
+/* SelectX service worker
+   - Free Dictionary API + Google Translate GTX, fetched in parallel (CORS-safe here)
+   - in-memory cache
+   - context menu: "Look up with SelectX"
+*/
 
-chrome.runtime.onInstalled.addListener(() => {
-  chrome.storage.sync.get(['preferredLang', 'showMode', 'theme'], (res) => {
-    const updates = {};
-    if (!res.preferredLang) updates.preferredLang = 'hi';
-    if (!res.showMode) updates.showMode = 'both';
-    if (!res.theme) updates.theme = 'system';
-    if (Object.keys(updates).length > 0) chrome.storage.sync.set(updates);
+const cache = new Map();
+async function cached(key, fn) {
+  if (cache.has(key)) return cache.get(key);
+  const val = await fn();
+  cache.set(key, val);
+  if (cache.size > 500) cache.delete(cache.keys().next().value);
+  return val;
+}
+
+/* ---------- Google Translate (GTX) ---------- */
+function gtx(text, tl, sl = 'auto') {
+  return cached(`g|${sl}|${tl}|${text}`, async () => {
+    const url =
+      'https://translate.googleapis.com/translate_a/single?client=gtx' +
+      `&sl=${encodeURIComponent(sl)}&tl=${encodeURIComponent(tl)}&dt=t&dt=rm&dt=bd&q=${encodeURIComponent(text)}`;
+    const r = await fetch(url);
+    if (!r.ok) throw new Error('translate ' + r.status);
+    const d = await r.json();
+    let out = '', roman = '', srcRoman = '';
+    for (const seg of d[0] || []) {
+      if (typeof seg[0] === 'string') out += seg[0];
+      else {
+        if (typeof seg[2] === 'string') roman += (roman ? ' ' : '') + seg[2];
+        if (typeof seg[3] === 'string') srcRoman += (srcRoman ? ' ' : '') + seg[3];
+      }
+    }
+    const byPos = {};
+    for (const p of d[1] || []) byPos[String(p[0]).toLowerCase()] = (p[1] || []).slice(0, 5);
+    return { text: out.trim(), roman, srcRoman, src: d[2] || '', byPos };
   });
+}
+
+/* If the text is already in the target language, translate to English instead */
+async function translateText(text, tl) {
+  let r = await gtx(text, tl);
+  let lang = tl;
+  if (r.src && r.src === tl && tl !== 'en') {
+    r = await gtx(text, 'en');
+    lang = 'en';
+  }
+  return Object.assign({}, r, { lang });
+}
+
+/* ---------- Free Dictionary ---------- */
+function dictFetch(word) {
+  return cached('d|' + word, async () => {
+    const r = await fetch('https://api.dictionaryapi.dev/api/v2/entries/en/' + encodeURIComponent(word));
+    if (!r.ok) return null;
+    const j = await r.json();
+    if (!Array.isArray(j) || !j.length) return null;
+    let phonetic = '', audio = '';
+    const byPos = new Map();
+    for (const e of j) {
+      phonetic = phonetic || e.phonetic || (e.phonetics || []).find((p) => p.text)?.text || '';
+      audio = audio || (e.phonetics || []).find((p) => p.audio)?.audio || '';
+      for (const m of e.meanings || []) {
+        const o = byPos.get(m.partOfSpeech) || { pos: m.partOfSpeech, defs: [], example: '', synonyms: [] };
+        for (const d of m.definitions || []) {
+          if (o.defs.length < 2) o.defs.push(d.definition);
+          if (!o.example && d.example) o.example = d.example;
+          (d.synonyms || []).forEach((s) => o.synonyms.push(s));
+        }
+        (m.synonyms || []).forEach((s) => o.synonyms.push(s));
+        byPos.set(m.partOfSpeech, o);
+      }
+    }
+    const meanings = [...byPos.values()].slice(0, 4).map((o) => ({
+      pos: o.pos, defs: o.defs, example: o.example, synonyms: [...new Set(o.synonyms)].slice(0, 5)
+    }));
+    return { phonetic, audio, meanings };
+  });
+}
+
+/* Candidate root forms: brighter -> bright, running -> run, studies -> study ... */
+function stems(w) {
+  const out = new Set();
+  const undouble = (s) => (s.length > 2 && s.at(-1) === s.at(-2) ? s.slice(0, -1) : s);
+  if (w.endsWith('ies')) out.add(w.slice(0, -3) + 'y');
+  if (w.endsWith('es')) out.add(w.slice(0, -2));
+  if (w.endsWith('s')) out.add(w.slice(0, -1));
+  if (w.endsWith('ier')) out.add(w.slice(0, -3) + 'y');
+  if (w.endsWith('iest')) out.add(w.slice(0, -4) + 'y');
+  if (w.endsWith('est')) { out.add(w.slice(0, -3)); out.add(undouble(w.slice(0, -3))); out.add(w.slice(0, -2)); }
+  if (w.endsWith('er')) { out.add(w.slice(0, -2)); out.add(undouble(w.slice(0, -2))); out.add(w.slice(0, -1)); }
+  if (w.endsWith('ed')) { out.add(w.slice(0, -2)); out.add(undouble(w.slice(0, -2))); out.add(w.slice(0, -1)); }
+  if (w.endsWith('ing')) { const b = w.slice(0, -3); out.add(b); out.add(undouble(b)); out.add(b + 'e'); }
+  if (w.endsWith('ly')) out.add(w.slice(0, -2));
+  out.delete(w);
+  return [...out].filter((s) => s.length > 2);
+}
+async function dictWithRoot(word) {
+  const direct = await dictFetch(word).catch(() => null);
+  if (direct) return Object.assign(structuredClone(direct), { root: null });
+  for (const s of stems(word)) {
+    const hit = await dictFetch(s).catch(() => null);
+    if (hit) return Object.assign(structuredClone(hit), { root: { from: word, to: s } });
+  }
+  return null;
+}
+
+/* ---------- Full lookup (Promise.all pipeline) ---------- */
+function doLookup({ text, tl, foreign }) {
+  return cached(`L|${foreign ? 1 : 0}|${tl}|${text.toLowerCase()}`, async () => {
+    let tr, srcLang = '', headEn = '';
+
+    if (foreign) {
+      // Non-Latin script word: translate to English, then define the English word
+      const t = await gtx(text, 'en');
+      srcLang = t.src;
+      tr = { text: t.text, roman: '', srcRoman: t.srcRoman, lang: 'en', posTr: {}, byPos: {} };
+      headEn = t.text.toLowerCase().replace(/[^a-z' -]/g, '').trim().split(/\s+/)[0] || '';
+    } else {
+      headEn = text.toLowerCase().trim();
+    }
+
+    const [dict, trRes] = await Promise.all([
+      headEn ? dictWithRoot(headEn).catch(() => null) : null,
+      foreign ? null : translateText(text, tl)
+    ]);
+    if (!foreign) {
+      tr = { text: trRes.text, roman: trRes.roman, srcRoman: '', lang: trRes.lang, posTr: {}, byPos: trRes.byPos };
+    }
+
+    const meanings = dict ? dict.meanings : [];
+    const exLang = foreign ? srcLang || tl : tr.lang;
+
+    await Promise.all(
+      meanings.map(async (m) => {
+        const jobs = [];
+        if (!foreign) {
+          const term = tr.byPos[m.pos] && tr.byPos[m.pos][0];
+          if (term && term !== tr.text) {
+            jobs.push(
+              gtx(term, 'en', tr.lang)
+                .then((r) => { tr.posTr[m.pos] = { text: term, roman: r.srcRoman }; })
+                .catch(() => { tr.posTr[m.pos] = { text: term, roman: '' }; })
+            );
+          } else {
+            tr.posTr[m.pos] = { text: tr.text, roman: tr.roman };
+          }
+          if (m.defs[0]) jobs.push(gtx(m.defs[0], exLang).then((r) => { m.gloss = r.text; }).catch(() => {}));
+        }
+        if (m.example) jobs.push(gtx(m.example, exLang).then((r) => { m.exTr = r.text; }).catch(() => {}));
+        await Promise.all(jobs);
+      })
+    );
+
+    return {
+      ok: true,
+      text,
+      foreign: !!foreign,
+      srcLang,
+      phonetic: dict ? dict.phonetic : '',
+      audio: dict ? dict.audio : '',
+      root: dict ? dict.root : null,
+      meanings,
+      tr
+    };
+  });
+}
+
+async function handle(msg, sender) {
+  switch (msg.type) {
+    case 'lookup':
+      return doLookup(msg);
+    case 'translate': {
+      const r = await translateText(msg.text, msg.tl);
+      return { ok: true, text: msg.text, tr: r, srcLang: r.src };
+    }
+    case 'search':
+      if (/^https:\/\//.test(msg.url)) await chrome.tabs.create({ url: msg.url, active: true });
+      return { ok: true };
+    case 'openOptions':
+      await chrome.runtime.openOptionsPage();
+      return { ok: true };
+    default:
+      return { ok: false, error: 'unknown message' };
+  }
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  handle(msg, sender)
+    .then(sendResponse)
+    .catch((e) => sendResponse({ ok: false, error: String((e && e.message) || e) }));
+  return true; // async response
+});
+
+/* ---------- Context menu ---------- */
+chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
-      id: "selectx-translate",
-      title: "Translate with SelectX",
-      contexts: ["selection"]
+      id: 'selectx-define',
+      title: 'Look up “%s” with SelectX',
+      contexts: ['selection']
     });
   });
 });
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
-  if (info.menuItemId === "selectx-translate" && info.selectionText && tab?.id) {
-    chrome.tabs.sendMessage(tab.id, { type: "TRIGGER_CARD", selectedText: info.selectionText }).catch(()=>{});
-  }
-});
-
-chrome.commands.onCommand.addListener((command) => {
-  if (command === "trigger_selectx") {
-    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-      if (tabs[0]?.id) chrome.tabs.sendMessage(tabs[0].id, { type: "KEYBOARD_TRIGGER" }).catch(()=>{});
-    });
-  }
-});
-
-const cache = new Map();
-const MAX_CACHE = 250;
-
-function saveToHistory(item) {
-  chrome.storage.local.get(['history'], (res) => {
-    let history = res.history || [];
-    history = history.filter(h => h.text.toLowerCase() !== item.text.toLowerCase());
-    history.unshift({ text: item.text, mode: item.mode, summary: (item.summary||"").slice(0,80), timestamp: Date.now() });
-    chrome.storage.local.set({ history: history.slice(0,25) });
-  });
-}
-
-// Clean and stem/lemmatize word variations for higher hit-rate
-function getWordVariants(word) {
-  const list = [word];
-  if (word.endsWith('ies') && word.length > 4) list.push(word.slice(0, -3) + 'y');
-  if (word.endsWith('ing') && word.length > 5) {
-    list.push(word.slice(0, -3));
-    list.push(word.slice(0, -3) + 'e');
-  }
-  if (word.endsWith('ed') && word.length > 4) {
-    list.push(word.slice(0, -2));
-    list.push(word.slice(0, -1));
-  }
-  if (word.endsWith('s') && !word.endsWith('ss') && word.length > 3) list.push(word.slice(0, -1));
-  return [...new Set(list)];
-}
-
-// Ultra-fast dictionary fetch with strict 1200ms timeout
-async function fetchDictionaryWithTimeout(word) {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 1200);
-
-  try {
-    const res = await fetch(`https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(word)}`, {
-      signal: controller.signal
-    });
-    clearTimeout(timeoutId);
-    if (!res.ok) throw new Error(res.status === 404 ? "Not found" : `HTTP ${res.status}`);
-    const data = await res.json();
-    return data;
-  } catch (err) {
-    clearTimeout(timeoutId);
-    throw err;
-  }
-}
-
-// Fallback: Extract dictionary definition directly from Google Edge CDN (<100ms)
-async function fetchGoogleDictionaryFallback(word) {
-  const googleUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=en&dt=md&dt=bd&q=${encodeURIComponent(word)}`;
-  const res = await fetch(googleUrl);
-  if (!res.ok) throw new Error("Google fallback failed");
-  const data = await res.json();
-
-  const meanings = [];
-  // Parse definitions from Google's dt=md array (index 12)
-  if (Array.isArray(data[12])) {
-    data[12].forEach(block => {
-      const partOfSpeech = block[0] || 'general';
-      const definitions = [];
-      if (Array.isArray(block[1])) {
-        block[1].forEach(defItem => {
-          if (defItem[0]) {
-            definitions.push({
-              definition: defItem[0],
-              example: defItem[2] || ''
-            });
-          }
-        });
-      }
-      if (definitions.length > 0) {
-        meanings.push({ partOfSpeech, definitions });
-      }
-    });
-  }
-
-  // Parse dictionary entry from Google's dt=bd array (index 1)
-  if (meanings.length === 0 && Array.isArray(data[1])) {
-    data[1].forEach(block => {
-      const partOfSpeech = block[0] || 'general';
-      const terms = Array.isArray(block[1]) ? block[1].join(', ') : '';
-      if (terms) {
-        meanings.push({
-          partOfSpeech,
-          definitions: [{ definition: terms }]
-        });
-      }
-    });
-  }
-
-  if (meanings.length > 0) {
-    return [{
-      word,
-      phonetic: '',
-      phonetics: [],
-      meanings
-    }];
-  }
-
-  throw new Error("No definition found in Google fallback");
-}
-
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message.type === "DEFINE") {
-    const rawWord = message.word?.trim().toLowerCase();
-    if (!rawWord) { sendResponse({ success: false, error: "Empty" }); return true; }
-
-    const cacheKey = `def:${rawWord}`;
-    if (cache.has(cacheKey)) { sendResponse(cache.get(cacheKey)); return true; }
-
-    const variants = getWordVariants(rawWord);
-
-    (async () => {
-      // 1. Try dictionaryapi.dev with variants and 1.2s timeout
-      for (const variant of variants) {
-        try {
-          const data = await fetchDictionaryWithTimeout(variant);
-          if (Array.isArray(data) && data.length > 0) {
-            const result = { success: true, data };
-            if (cache.size > MAX_CACHE) cache.clear();
-            cache.set(cacheKey, result);
-            sendResponse(result);
-            saveToHistory({ text: rawWord, mode: 'definition', summary: data[0]?.meanings?.[0]?.definitions?.[0]?.definition || "Defined" });
-            return;
-          }
-        } catch (_) {}
-      }
-
-      // 2. Fast fallback to Google Edge dictionary
-      try {
-        const googleData = await fetchGoogleDictionaryFallback(rawWord);
-        const result = { success: true, data: googleData };
-        if (cache.size > MAX_CACHE) cache.clear();
-        cache.set(cacheKey, result);
-        sendResponse(result);
-        saveToHistory({ text: rawWord, mode: 'definition', summary: googleData[0]?.meanings?.[0]?.definitions?.[0]?.definition || "Defined" });
-        return;
-      } catch (gErr) {
-        sendResponse({ success: false, error: "No definition found" });
-      }
-    })();
-
-    return true;
-  }
-
-  if (message.type === "TRANSLATE") {
-    const text = message.text?.trim();
-    if (!text) { sendResponse({ success: false, error: "Empty" }); return true; }
-    const targetLang = (message.targetLang || 'hi').toLowerCase();
-    const sourceLang = message.sourceLang || 'auto';
-    const cacheKey = `trans:${text}:${sourceLang}:${targetLang}`;
-    if (cache.has(cacheKey)) { sendResponse(cache.get(cacheKey)); return true; }
-
-    const googleUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(sourceLang)}&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(text)}`;
-
-    fetch(googleUrl)
-      .then(res => { if (!res.ok) throw new Error(`HTTP ${res.status}`); return res.json(); })
-      .then(data => {
-        let translatedText = '';
-        if (Array.isArray(data) && Array.isArray(data[0])) translatedText = data[0].map(s => s[0] || '').join('');
-        if (!translatedText) throw new Error("No translation");
-        const result = { success: true, translatedText, detectedSource: data[2] || sourceLang, service: 'google' };
-        if (cache.size > MAX_CACHE) cache.clear();
-        cache.set(cacheKey, result);
-        sendResponse(result);
-        saveToHistory({ text, mode: 'translation', summary: translatedText });
-      })
-      .catch(err => {
-        const shortTarget = targetLang.split('-')[0];
-        const shortSource = sourceLang === 'auto' ? 'en' : sourceLang.split('-')[0];
-        const langpair = `${shortSource}|${shortTarget}`;
-        const myMemoryUrl = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text.slice(0, 500))}&langpair=${encodeURIComponent(langpair)}`;
-        fetch(myMemoryUrl)
-          .then(r => { if (!r.ok) throw new Error(`MM ${r.status}`); return r.json(); })
-          .then(mmData => {
-            if (mmData.responseData?.translatedText) {
-              const result = { success: true, translatedText: mmData.responseData.translatedText, detectedSource: shortSource, service: 'mymemory' };
-              cache.set(cacheKey, result);
-              sendResponse(result);
-              saveToHistory({ text, mode: 'translation', summary: result.translatedText });
-            } else throw new Error(mmData.responseDetails || "Failed");
-          })
-          .catch(mmErr => sendResponse({ success: false, error: mmErr.message || err.message }));
-      });
-    return true;
+  if (info.menuItemId === 'selectx-define' && tab && tab.id != null) {
+    chrome.tabs.sendMessage(tab.id, { type: 'sx-context-define', text: info.selectionText || '' }).catch(() => {});
   }
 });

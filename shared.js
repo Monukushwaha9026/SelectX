@@ -23,6 +23,7 @@
     autoDetect: true,
     autoPronounce: false,
     scale: 1,                    // 0.62 - 1.35
+    cardWidth: null,
     frost: 'silk',               // crystal | silk | solid
     springSpeed: 1,              // 1.35 snappy | 1 liquid | 0.7 cinematic
     glideThreshold: 150          // px, Rule 1 vs Rule 2

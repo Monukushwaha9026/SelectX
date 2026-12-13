@@ -586,6 +586,8 @@ root.append(...tmp.childNodes);
         <div class="well"><i class="caustic c1"></i><i class="caustic c2"></i><div class="wc"></div></div>
       </div>
      <div class="qs"></div>
+      <div class="rz-edge rz-edge-l" title="Drag to resize"></div>
+      <div class="rz-edge rz-edge-r" title="Drag to resize"></div>
     </div>`;
   }
 
@@ -607,6 +609,7 @@ root.append(...tmp.childNodes);
       min: false, saved: false, req: 0, scale: clamp(cfg.scale, 0.62, 1.35)
     };
     el.style.setProperty('--sx-scale', String(c.scale));
+    if (cfg.cardWidth) { el.style.setProperty('--card-w', cfg.cardWidth + 'px'); c.cardWidth = cfg.cardWidth; }
     applyFrost(c);
     st.card = c;
     wireCard(c);
@@ -666,6 +669,76 @@ root.append(...tmp.childNodes);
     }
   }
 
+  function wireResizeEdge(c) {
+    const el = c.el;
+    const handles = el.querySelectorAll('.rz-edge');
+
+    handles.forEach((h) => {
+      h.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+
+        const isRight = h.classList.contains('rz-edge-r');
+        const startX = e.clientX;
+        const startW = el.getBoundingClientRect().width;
+        const startLeft = parseFloat(c.posEl.style.left) || c.posEl.getBoundingClientRect().left;
+
+        h.classList.add('resizing');
+        el.classList.add('resizing');
+        try { h.setPointerCapture(e.pointerId); } catch (err) {}
+
+        const move = (ev) => {
+          const deltaX = ev.clientX - startX;
+          const minW = 300;
+          const maxW = Math.max(340, window.innerWidth - 32);
+
+          let newWidth;
+          if (isRight) {
+            newWidth = clamp(startW + deltaX, minW, maxW);
+          } else {
+            newWidth = clamp(startW - deltaX, minW, maxW);
+            const appliedDelta = newWidth - startW;
+            c.posEl.style.left = (startLeft - appliedDelta) + 'px';
+          }
+
+          el.style.setProperty('--card-w', newWidth + 'px');
+          c.cardWidth = newWidth;
+
+          if (!c.detached && st.sel) {
+            placeCard();
+          }
+        };
+
+        const up = (ev) => {
+          h.classList.remove('resizing');
+          el.classList.remove('resizing');
+          h.removeEventListener('pointermove', move);
+          h.removeEventListener('pointerup', up);
+          try { h.releasePointerCapture(ev.pointerId); } catch (err) {}
+
+          if (c.cardWidth) {
+            cfg.cardWidth = c.cardWidth;
+            SX.setSettings({ cardWidth: c.cardWidth });
+          }
+        };
+
+        h.addEventListener('pointermove', move);
+        h.addEventListener('pointerup', up);
+      });
+
+      h.addEventListener('dblclick', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        el.style.removeProperty('--card-w');
+        delete c.cardWidth;
+        delete cfg.cardWidth;
+        SX.setSettings({ cardWidth: null });
+        if (!c.detached && st.sel) placeCard();
+      });
+    });
+  }
+
   /* ---------- Card wiring: clicks, drag, resize ---------- */
   function wireCard(c) {
     const el = c.el;
@@ -683,6 +756,7 @@ root.append(...tmp.childNodes);
       if (q === 'auto') SX.setSettings({ autoPronounce: e.target.checked });
     });
     el.querySelector('.topbar').addEventListener('pointerdown', startDrag);
+    wireResizeEdge(c);
   }
 
   function onCardClick(e) {
@@ -783,7 +857,7 @@ root.append(...tmp.childNodes);
     c.posEl.classList.add('fixed');
     c.posEl.style.transform = '';
     c.posEl.style.left = r.left + 'px';
-    c.posEl.style.top = r.top + 'px';
+    c.posEl.style.top = Math.max(8, r.top) + 'px';
     c.el.classList.add('detached');
     morph(c, () => paintBody(c)); // shows the re-anchor chip
   }
@@ -842,6 +916,7 @@ root.append(...tmp.childNodes);
       if (st.card !== c || rid !== c.req) return;
     }
     morph(c, () => paintBody(c));
+    if (!c.detached) placeCard();
     if (c.mode === 'dict' && cfg.autoPronounce && c.data) speak(text, langOf(text), null);
   }
 
@@ -918,7 +993,7 @@ root.append(...tmp.childNodes);
       : '';
 
     return `${crumb(c)}
-      <div class="hrow"><div class="hl"><h1 class="hw${dev ? ' dev' : ''}">${esc(c.word)}</h1>
+       <div class="hrow"><div class="hl">
         ${spk('speak-en', 'o-main')}
         <button class="orb2 o-star${c.saved ? ' on' : ''}" data-act="star" type="button" title="Save to Vault">${SX.UI.star}</button></div>
         ${rightPill}</div>
@@ -942,12 +1017,11 @@ root.append(...tmp.childNodes);
     const long = tr.text.length > 22;
     const rom = cfg.showRoman && tr.roman ? `<span class="roman">${esc(tr.roman)}</span>` : '';
     return `${crumb(c)}
-      <div class="hrow"><div class="hl"><div class="srcq">${esc(c.word)}</div>${spk('speak-en', 'o-main')}</div>
+      <div class="hrow tr-top"><div class="hl">${detName ? `<span class="rootnote det-pill">${esc(detName)} →</span>` : ''}${spk('speak-en', 'o-sm')}</div>
         ${langPill(tr.lang || cfg.targetLang, tr.lang !== 'en')}</div>
-      <div class="phon">${detName ? `<span class="rootnote">Detected: ${esc(detName)}</span>` : ''}</div>
-      <div class="sub1"><div class="s1l"><div class="badge">1</div><div>
+      <div class="sub1 tr-sub1"><div class="s1l"><div class="badge">1</div><div class="s1b">
           <div class="lbl1">${L.name} Translation</div>
-          <div class="native${long ? ' long' : ''}">${esc(tr.text)}</div>${rom}
+          <div class="native${long ? ' long' : ''} card-paragraph">${esc(tr.text)}</div>${rom}
         </div></div>${spk('speak-tr', 'o-sm')}</div>`;
   }
 
